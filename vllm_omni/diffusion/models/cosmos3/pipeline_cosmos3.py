@@ -1147,6 +1147,8 @@ class Cosmos3OmniDiffusersPipeline(
     * **T2V** otherwise (default video generation).
     """
 
+    policy_rollout_inputs = ("raw",)
+
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
