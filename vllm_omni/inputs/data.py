@@ -27,6 +27,20 @@ from vllm_omni.lora.request import LoRARequest
 DIFFUSION_QUALITY_LEVELS: tuple[str, ...] = ("lossless", "high")
 
 
+@dataclass
+class PolicyVersionBinding:
+    expected: str | None
+    actual: str | None = None
+
+
+class PolicyVersionMismatchError(ValueError):
+    """The committed policy differs from the requested one at admission."""
+
+
+class PolicyRolloutBusyError(RuntimeError):
+    """An admitted rollout still needs its current policy weights."""
+
+
 class OmniTextPrompt(TextPrompt):
     """Text prompt with optional embeddings and stage payloads.
 

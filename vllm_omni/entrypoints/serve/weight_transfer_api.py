@@ -21,9 +21,18 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
 
+from vllm_omni.inputs.data import PolicyRolloutBusyError
+
 logger = init_logger(__name__)
 
 router = APIRouter()
+
+
+def _update_id_from_body(body: dict) -> str | None:
+    value = body.get("update_id")
+    if value is not None and (not isinstance(value, str) or not value.strip() or value == "__unnamed__"):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, "Invalid update_id: expected a non-empty, non-reserved string")
+    return value
 
 
 def _get_engine_client(request: Request):
@@ -94,14 +103,7 @@ async def start_weight_update(request: Request):
                 status_code=HTTPStatus.BAD_REQUEST,
                 detail="Request body must be a JSON object",
             )
-        raw_update_id = body.get("update_id")
-        if raw_update_id is not None:
-            if not isinstance(raw_update_id, str) or not raw_update_id.strip():
-                raise HTTPException(
-                    status_code=HTTPStatus.BAD_REQUEST,
-                    detail="'update_id' must be a non-empty string",
-                )
-            update_id = raw_update_id
+        update_id = _update_id_from_body(body)
 
     try:
         engine = _get_engine_client(request)
@@ -113,6 +115,8 @@ async def start_weight_update(request: Request):
         if isinstance(info, dict):
             resp.update(info)
         return JSONResponse(content=resp)
+    except PolicyRolloutBusyError as err:
+        return JSONResponse(content={"error": str(err)}, status_code=HTTPStatus.CONFLICT)
     except Exception as err:
         logger.exception("Failed to start weight update")
         return JSONResponse(
@@ -178,8 +182,7 @@ async def finish_weight_update(request: Request):
             raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
         if body.get("weight_version") is not None:
             weight_version = str(body["weight_version"])
-        if body.get("update_id") is not None:
-            update_id = str(body["update_id"])
+        update_id = _update_id_from_body(body)
 
     try:
         engine = _get_engine_client(request)
@@ -188,6 +191,8 @@ async def finish_weight_update(request: Request):
         if isinstance(info, dict):
             resp.update(info)
         return JSONResponse(content=resp)
+    except PolicyRolloutBusyError as err:
+        return JSONResponse(content={"error": str(err)}, status_code=HTTPStatus.CONFLICT)
     except Exception as err:
         logger.exception("Failed to finish weight update")
         return JSONResponse(
@@ -206,8 +211,9 @@ async def abort_weight_update(request: Request):
             body = json.loads(raw_body)
         except json.JSONDecodeError as e:
             raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from e
-        if isinstance(body, dict) and body.get("update_id") is not None:
-            update_id = str(body["update_id"])
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
+        update_id = _update_id_from_body(body)
     try:
         engine = _get_engine_client(request)
         info = await engine.abort_weight_update(update_id=update_id)
@@ -215,6 +221,8 @@ async def abort_weight_update(request: Request):
         if isinstance(info, dict):
             resp.update(info)
         return JSONResponse(content=resp)
+    except PolicyRolloutBusyError as err:
+        return JSONResponse(content={"error": str(err)}, status_code=HTTPStatus.CONFLICT)
     except Exception as err:
         logger.exception("Failed to abort weight update")
         return JSONResponse(

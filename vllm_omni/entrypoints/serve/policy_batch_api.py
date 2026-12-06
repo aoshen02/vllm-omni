@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Batch HTTP policy rollout API for vLLM-Omni (RLinf / VLA integration).
+
+Implements ``POST /v1/realtime/batch_step`` (``mode="policy_inference"``) and
+``GET /v1/rl/capabilities`` following the converged design in vLLM-Omni #11279
+and RLinf #1960:
+- Supports both ``application/msgpack`` (compact tensor transport) and JSON.
+- Supports both raw OpenPI ``robot_obs`` items (eval) and RLinf-preprocessed
+  tensor batches with per-step ``sigmas`` / ``noise`` (train).
+- Enforces ``expected_policy_version`` checks and echoes the actual executed
+  ``actual_policy_version`` and ``committed_step_id``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from http import HTTPStatus
+from typing import Any
+
+import msgpack
+import numpy as np
+import torch
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from vllm.logger import init_logger
+
+from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
+from vllm_omni.inputs.data import (
+    OmniDiffusionSamplingParams,
+    PolicyRolloutBusyError,
+    PolicyVersionBinding,
+    PolicyVersionMismatchError,
+)
+
+logger = init_logger(__name__)
+
+router = APIRouter()
+
+
+def _get_engine_client(request: Request):
+    return request.app.state.engine_client
+
+
+def _pack_tensor(arr: Any) -> dict[str, Any]:
+    """Encode a torch.Tensor or np.ndarray into a compact msgpack-safe dict."""
+    if isinstance(arr, torch.Tensor):
+        np_arr = arr.detach().cpu().contiguous().numpy()
+    else:
+        np_arr = np.ascontiguousarray(arr)
+    return {
+        "__tensor__": True,
+        "dtype": str(np_arr.dtype),
+        "shape": list(np_arr.shape),
+        "data": np_arr.tobytes(),
+    }
+
+
+def _unpack_tensor(obj: Any) -> Any:
+    """Recursively decode ``__tensor__`` dicts back into numpy arrays."""
+    if isinstance(obj, dict):
+        if obj.get("__tensor__"):
+            arr = np.frombuffer(obj["data"], dtype=np.dtype(obj["dtype"])).reshape(obj["shape"])
+            return arr.copy()
+        return {k: _unpack_tensor(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_unpack_tensor(v) for v in obj]
+    return obj
+
+
+def _to_jsonable(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu().numpy().tolist()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, dict):
+        return {k: _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    return obj
+
+
+def _encode_response(payload: dict[str, Any], use_msgpack: bool, status_code: int = 200) -> Response:
+    if use_msgpack:
+
+        def _default(x: Any) -> Any:
+            if isinstance(x, (torch.Tensor, np.ndarray)):
+                return _pack_tensor(x)
+            raise TypeError(f"Unsupported msgpack type: {type(x)}")
+
+        body = msgpack.packb(payload, default=_default, use_bin_type=True)
+        return Response(content=body, status_code=status_code, media_type="application/msgpack")
+    return JSONResponse(content=_to_jsonable(payload), status_code=status_code)
+
+
+def _get_weight_version(engine: Any) -> str:
+    getter = getattr(engine, "get_weight_version", None)
+    if callable(getter):
+        return str(getter())
+    return str(getattr(engine, "_weight_version", "0"))
+
+
+def _policy_pipeline(engine) -> type | None:
+    config = engine.get_diffusion_od_config()
+    return resolve_pipeline_cls(config) if config is not None else None
+
+
+@router.get("/v1/rl/capabilities")
+async def get_rl_capabilities(request: Request):
+    engine = _get_engine_client(request)
+    pipeline = _policy_pipeline(engine)
+    inputs = getattr(pipeline, "policy_rollout_inputs", ())
+    return JSONResponse(
+        content={
+            "schema_version": "rlinf-rollout/v1",
+            "endpoints": ["/v1/realtime/batch_step"] if inputs else [],
+            "modes": ["policy_inference"] if inputs else [],
+            "eval": bool(inputs),
+            "train_trace": "trace" in inputs,
+            "weight_reload": bool(
+                inputs and getattr(pipeline, "supports_weight_reload", False) and engine.weight_transfer_enabled
+            ),
+            "weight_version": _get_weight_version(engine),
+            "response_transports": ["msgpack", "json"],
+        }
+    )
+
+
+async def _decode_batch_body(request: Request) -> tuple[dict[str, Any], bool]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    accept = (request.headers.get("accept") or "").lower()
+    is_msgpack = "msgpack" in content_type
+    use_msgpack_resp = is_msgpack or ("msgpack" in accept)
+    raw_body = await request.body()
+    try:
+        body = _unpack_tensor(msgpack.unpackb(raw_body, raw=False)) if is_msgpack else await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=f"Failed to decode request body: {exc}") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="Request body must be a mapping")
+    if body.get("mode", "policy_inference") != "policy_inference":
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail=f"Unsupported batch_step mode {body.get('mode')!r}; expected 'policy_inference'.",
+        )
+    return body, use_msgpack_resp
+
+
+def _build_sampling_params(
+    body: dict[str, Any], *, raw_batch: bool = False
+) -> tuple[OmniDiffusionSamplingParams, list[str]]:
+    extra_args: dict[str, Any] = {"return_trajectory_latents": bool(body.get("return_trajectory_latents", False))}
+    if body.get("preprocessed_inputs") is not None:
+        extra_args["preprocessed_inputs"] = body["preprocessed_inputs"]
+        lang_tokens = np.asarray(body["preprocessed_inputs"].get("lang_tokens"))
+        if lang_tokens.ndim != 2 or not lang_tokens.shape[0]:
+            raise HTTPException(400, "lang_tokens must have shape [batch, length] with a nonempty batch")
+        bsz = lang_tokens.shape[0]
+        raw_ids = body.get("item_ids")
+        if raw_ids is not None and (not isinstance(raw_ids, list) or len(raw_ids) != bsz):
+            raise HTTPException(400, "item_ids must contain one ID per input row")
+        item_ids = [str(x) for x in raw_ids] if raw_ids is not None else [f"item-{i}" for i in range(bsz)]
+    elif isinstance(body.get("items"), list) and body["items"]:
+        items = body["items"]
+        if any(not isinstance(it, dict) or not isinstance(it.get("robot_obs"), dict) for it in items):
+            raise HTTPException(400, "Each raw item must include a robot_obs mapping")
+        item_ids = [str(it.get("item_id", f"item-{i}")) for i, it in enumerate(items)]
+        observations = [it["robot_obs"] for it in items]
+        extra_args["robot_obs"] = observations if raw_batch else observations[0]
+        if any("noise" in it for it in items):
+            if not all("noise" in it for it in items):
+                raise HTTPException(400, "Supply noise for every raw item or for none")
+            extra_args["noise"] = np.stack([np.asarray(it["noise"], dtype=np.float32) for it in items], axis=0)
+    else:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST,
+            detail="batch_step requires either 'preprocessed_inputs' or non-empty 'items'.",
+        )
+
+    sp_kwargs: dict[str, Any] = {"extra_args": extra_args}
+    if body.get("num_inference_steps") is not None:
+        sp_kwargs["num_inference_steps"] = int(body["num_inference_steps"])
+    if body.get("seed") is not None:
+        sp_kwargs["seed"] = int(body["seed"])
+    return OmniDiffusionSamplingParams(**sp_kwargs), item_ids
+
+
+def _format_batch_response(
+    *,
+    request_id: str,
+    step_id: Any,
+    actual_version: str,
+    item_ids: list[str],
+    result: Any,
+    batched_response: bool,
+) -> dict[str, Any]:
+    custom_out = getattr(result, "multimodal_output", None) or getattr(result, "custom_output", None)
+    if custom_out is None:
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected output structure from engine: {type(result)}",
+        )
+    actions = custom_out.get("actions")
+    if actions is None:
+        raise HTTPException(500, "Policy pipeline returned no actions")
+    model_actions = custom_out.get("model_actions")
+    chains = custom_out.get("chains")
+    if chains is None:
+        chains = getattr(result, "trajectory_latents", None)
+    transition_logprobs = custom_out.get("transition_logprobs")
+    if transition_logprobs is None:
+        transition_logprobs = getattr(result, "trajectory_log_probs", None)
+
+    base: dict[str, Any] = {
+        "request_id": request_id,
+        "committed_step_id": step_id,
+        "actual_policy_version": actual_version,
+        "status": "ok",
+    }
+    if batched_response:
+        base.update({"item_ids": item_ids, "actions": actions})
+        if model_actions is not None:
+            base["model_actions"] = model_actions
+        if chains is not None:
+            base["chains"] = chains
+        if transition_logprobs is not None:
+            base["transition_logprobs"] = transition_logprobs
+        return base
+
+    bsz = len(item_ids)
+
+    def slice_item(arr, i):
+        return arr[i] if bsz > 1 or getattr(arr, "ndim", None) == 3 else arr
+
+    resp_items = []
+    for i, item_id in enumerate(item_ids):
+        entry: dict[str, Any] = {
+            "item_id": item_id,
+            "status": "ok",
+            "actual_policy_version": actual_version,
+            "actions": slice_item(actions, i),
+        }
+        if model_actions is not None:
+            entry["model_actions"] = slice_item(model_actions, i)
+        if chains is not None:
+            entry["chains"] = chains[i]
+        if transition_logprobs is not None:
+            entry["transition_logprobs"] = transition_logprobs[i]
+        resp_items.append(entry)
+    base["items"] = resp_items
+    return base
+
+
+@router.post("/v1/realtime/batch_step")
+async def realtime_batch_step(request: Request):
+    body, use_msgpack_resp = await _decode_batch_body(request)
+    engine = _get_engine_client(request)
+    inputs = getattr(_policy_pipeline(engine), "policy_rollout_inputs", ())
+    preprocessed = body.get("preprocessed_inputs")
+    if preprocessed is not None and not isinstance(preprocessed, dict):
+        raise HTTPException(400, "preprocessed_inputs must be a mapping")
+    kind = "preprocessed" if preprocessed is not None else "raw"
+    if kind not in inputs:
+        raise HTTPException(422, f"This pipeline does not support {kind} policy inputs")
+    if body.get("return_trajectory_latents") and (kind != "preprocessed" or "trace" not in inputs):
+        raise HTTPException(422, "Training trace requires a trace-capable pipeline and preprocessed inputs")
+    if kind == "raw" and isinstance(body.get("items"), list) and len(body["items"]) > 1 and "raw_batch" not in inputs:
+        raise HTTPException(422, "This pipeline supports only a single raw observation")
+    expected_version = body.get("expected_policy_version")
+    binding = PolicyVersionBinding(None if expected_version is None else str(expected_version))
+
+    request_id = str(body.get("request_id") or f"batch-step-{uuid.uuid4().hex}")
+    sampling_params, item_ids = _build_sampling_params(body, raw_batch="raw_batch" in inputs)
+    num_stages = len(getattr(engine, "stage_list", [None])) or 1
+
+    result = None
+    try:
+        async for output in engine.generate(
+            prompt={"prompt": ""},
+            request_id=request_id,
+            sampling_params_list=[sampling_params] * num_stages,
+            policy_version=binding,
+        ):
+            result = output
+    except PolicyRolloutBusyError as err:
+        raise HTTPException(503, str(err)) from err
+    except PolicyVersionMismatchError:
+        return _encode_response(
+            {
+                "error": "POLICY_VERSION_MISMATCH",
+                "expected_policy_version": binding.expected,
+                "actual_policy_version": binding.actual,
+            },
+            use_msgpack=use_msgpack_resp,
+            status_code=HTTPStatus.CONFLICT,
+        )
+    if result is None or binding.actual is None:
+        raise HTTPException(500, "Engine returned no version-bound policy output")
+
+    payload = _format_batch_response(
+        request_id=request_id,
+        step_id=body.get("step_id"),
+        actual_version=binding.actual,
+        item_ids=item_ids,
+        result=result,
+        batched_response=bool(body.get("batched_response", False)),
+    )
+    return _encode_response(payload, use_msgpack=use_msgpack_resp)

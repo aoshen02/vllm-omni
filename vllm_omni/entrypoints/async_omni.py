@@ -17,6 +17,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import cached_property, wraps
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -40,7 +41,14 @@ from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import client_error_metadata
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
+from vllm_omni.inputs.data import (
+    OmniDiffusionSamplingParams,
+    OmniSamplingParams,
+    PolicyRolloutBusyError,
+    PolicyVersionBinding,
+    PolicyVersionMismatchError,
+    disable_watermarking,
+)
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -73,6 +81,15 @@ def ar_level2_wake_enabled() -> bool:
     (e.g. an RL full-weight sync) before generating again.
     """
     return os.environ.get("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", "0") == "1"
+
+
+def _serialize_weight_update(method):
+    @wraps(method)
+    async def serialized(self, *args, **kwargs):
+        async with self._weight_update_lock:
+            return await method(self, *args, **kwargs)
+
+    return serialized
 
 
 class AsyncOmni(AsyncOmniBase, EngineClient):
@@ -121,6 +138,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # drain/offload. Streaming generate does not hold a slot while
         # waiting for the next client chunk.
         self._admitting: int = 0
+        self._policy_readers = 0
+        self._policy_update_starting = False
         # In-flight add_request_async tasks awaiting queue room, keyed by
         # internal request id. A full request queue against a paused engine
         # used to wedge the event loop (sync_q.put blocks the calling thread),
@@ -169,6 +188,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         submitted: asyncio.Future[None] | None = None,
         entry_stage_id: int = 0,
         watermarking: bool | None = None,
+        policy_version: PolicyVersionBinding | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Generate outputs for the given prompt(s) asynchronously.
 
@@ -226,7 +246,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # side. Park here until the full wake instead of erroring (#8678).
         streaming_input = isinstance(prompt, AsyncGenerator)
         async with self._pause_cond:
-            await self._pause_cond.wait_for(self._generation_admission_ready)
+            if policy_version is None:
+                await self._pause_cond.wait_for(self._generation_admission_ready)
+            else:
+                await self._pause_cond.wait_for(
+                    lambda: self._generation_admission_ready()
+                    and not self._policy_update_starting
+                    and getattr(self, "_active_update_id", None) is None
+                )
+                if self._policy_reload_required:
+                    raise PolicyRolloutBusyError("Policy unavailable until a complete weight reload succeeds")
+                policy_version.actual = self.get_weight_version()
+                if policy_version.expected is not None and policy_version.expected != policy_version.actual:
+                    raise PolicyVersionMismatchError
+                self._policy_readers += 1
             if not streaming_input:
                 self._admitting = getattr(self, "_admitting", 0) + 1
         admitting = not streaming_input
@@ -415,6 +448,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             logger.info(f"[AsyncOmni] Request {request_id} failed (input error): {e}")
             raise
         finally:
+            if policy_version is not None:
+                self._policy_readers -= 1
             self._cancel_input_pump(input_stream_task)
             if admitting:
                 await self._release_generate_admission()
@@ -1821,29 +1856,61 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Return the last committed policy weight version."""
         return str(getattr(self, "_weight_version", "0"))
 
+    _policy_reload_required = False
+
+    @cached_property
+    def _weight_update_lock(self) -> asyncio.Lock:
+        return asyncio.Lock()
+
+    def _check_update_owner(self, update_id: str | None) -> None:
+        if update_id == "__unnamed__" or getattr(self, "_active_update_id", None) != (
+            "__unnamed__" if update_id is None else update_id
+        ):
+            raise PolicyRolloutBusyError("Weight update ID does not match the active session")
+
+    @_serialize_weight_update
     async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
         """Start a new weight update session across configured stages (idempotent per update_id)."""
         active_id = getattr(self, "_active_update_id", None)
         if update_id is not None:
-            if not isinstance(update_id, str) or not update_id.strip():
+            if not isinstance(update_id, str) or not update_id.strip() or update_id == "__unnamed__":
                 raise ValueError("update_id must be a non-empty string")
             if active_id == update_id:
                 return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": update_id}
             committed = getattr(self, "_committed_update_ids", {})
             if update_id in committed:
                 return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
-            await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
-        else:
-            await self._weight_transfer_rpc("start_weight_update")
-        self._active_update_id = update_id or "__unnamed__"
+        if active_id is not None:
+            raise PolicyRolloutBusyError("Another weight update is active")
+        if getattr(self, "_policy_readers", 0):
+            raise PolicyRolloutBusyError("Drain active policy rollouts before updating their weights")
+        if getattr(self, "_policy_update_starting", False):
+            raise PolicyRolloutBusyError("A policy update is starting")
+        self._policy_update_starting = True
+        try:
+            if update_id is None:
+                await self._weight_transfer_rpc("start_weight_update")
+            else:
+                await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+            self._active_update_id = update_id or "__unnamed__"
+        finally:
+            self._policy_update_starting = False
+            if hasattr(self, "_pause_cond"):
+                await self._notify_generation_waiters()
         logger.info("[%s] Weight update session started (update_id=%s)", self._name, self._active_update_id)
-        return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": self._active_update_id}
+        return {
+            "outcome": "IN_PROGRESS",
+            "weight_version": self.get_weight_version(),
+            "update_id": self._active_update_id,
+        }
 
+    @_serialize_weight_update
     async def update_weights(self, update_info: dict) -> None:
         """Send weight update chunk to all stages."""
         await self._weight_transfer_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
+    @_serialize_weight_update
     async def finish_weight_update(
         self,
         weight_version: str | None = None,
@@ -1857,29 +1924,40 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         if update_id is not None and update_id in committed:
             return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
 
+        self._check_update_owner(update_id)
         await self._weight_transfer_rpc("finish_weight_update")
         if weight_version is not None and str(weight_version).strip():
             new_ver = str(weight_version)
         else:
             cur = self.get_weight_version()
             new_ver = str(int(cur) + 1) if cur.isdigit() else f"{cur}+1"
+        self._policy_reload_required = False
         self._weight_version = new_ver
         eff_id = update_id or getattr(self, "_active_update_id", None)
         if eff_id and eff_id != "__unnamed__":
             committed[eff_id] = new_ver
         self._active_update_id = None
+        if hasattr(self, "_pause_cond"):
+            await self._notify_generation_waiters()
         logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, new_ver)
         return {"outcome": "COMMITTED", "weight_version": new_ver, "update_id": eff_id or ""}
 
+    @_serialize_weight_update
     async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
         """Abort an in-progress weight update without advancing weight_version."""
-        if update_id is not None:
-            await self._weight_transfer_rpc("abort_weight_update", (update_id,))
-        else:
-            await self._weight_transfer_rpc("abort_weight_update")
+        self._check_update_owner(update_id)
+        results = await self._weight_transfer_rpc("abort_weight_update", (update_id,) if update_id else ())
+        rolled_back = bool(results) and all(self._coerce_stage_bool(result) for result in results)
+        self._policy_reload_required |= not rolled_back
         self._active_update_id = None
+        if hasattr(self, "_pause_cond"):
+            await self._notify_generation_waiters()
         logger.info("[%s] Weight update session aborted (weight_version=%s)", self._name, self.get_weight_version())
-        return {"outcome": "ROLLED_BACK", "aborted": True, "weight_version": self.get_weight_version()}
+        return {
+            "outcome": "ROLLED_BACK" if rolled_back else "RELOAD_REQUIRED",
+            "aborted": True,
+            "weight_version": self.get_weight_version(),
+        }
 
     async def do_log_stats(self) -> None:
         """Log statistics.

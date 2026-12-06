@@ -1217,6 +1217,7 @@ class DiffusionWorker:
                 raise
             self._weight_update_active = False
             self._weight_update_id = None
+            self._end_inplace_weight_update(commit=False)
             try:
                 engine.reset_weight_update_target()
             except Exception:
@@ -1225,6 +1226,11 @@ class DiffusionWorker:
                     exc_info=True,
                 )
             raise
+
+    def _end_inplace_weight_update(self, *, commit: bool) -> bool | None:
+        pipeline = self.model_runner.pipeline if self.model_runner is not None else None
+        end = getattr(pipeline, "end_inplace_weight_update", None)
+        return end(commit=commit) if end is not None else None
 
     def finish_weight_update(self) -> None:
         """Finish the current weight update session."""
@@ -1235,8 +1241,10 @@ class DiffusionWorker:
         try:
             if not inplace:
                 engine.finish_weight_update()
-            elif hasattr(engine, "_packed_importer"):
-                engine._packed_importer.close()
+            else:
+                if hasattr(engine, "_packed_importer"):
+                    engine._packed_importer.close()
+                self._end_inplace_weight_update(commit=True)
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
@@ -1262,17 +1270,24 @@ class DiffusionWorker:
         self._weight_update_active = False
         self._weight_update_id = None
         abort_fn = getattr(engine, "abort_weight_update", None)
+        transport_safe = None
         try:
             if callable(abort_fn):
-                abort_fn()
+                transport_safe = abort_fn() is True
             else:
                 engine.reset_weight_update_target()
         except Exception:
+            transport_safe = False
             logger.warning(
                 "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
                 exc_info=True,
             )
-        return True
+        pipeline_safe = self._end_inplace_weight_update(commit=False)
+        # A target reset alone says nothing about live weights. In that case
+        # only a pipeline that tracked in-place writes can confirm rollback.
+        if transport_safe is None:
+            return pipeline_safe is True
+        return transport_safe and pipeline_safe is not False
 
     def execute_model(
         self,
