@@ -60,6 +60,41 @@ def test_pipeline_declares_layerwise_offload_components() -> None:
     assert Cosmos3VFMTransformer._layerwise_offload_blocks_attrs == ["gen_layers"]
 
 
+def test_load_weights_checks_full_checkpoint_only_on_initial_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3
+
+    pipeline_cls = pipeline_cosmos3.Cosmos3OmniDiffusersPipeline
+    pipeline = object.__new__(pipeline_cls)
+    nn.Module.__init__(pipeline)
+    transformer = nn.Linear(2, 2, bias=False)
+    transformer.rig_view_embed = nn.Embedding(2, 2)
+    transformer.post_load_weights = Mock()
+    rig_view_weight = "transformer.rig_view_embed.weight"
+
+    def require_rig_view_weight(loaded: set[str]) -> None:
+        if rig_view_weight not in loaded:
+            raise ValueError("Incomplete multiview checkpoint")
+
+    transformer.validate_loaded_weights = Mock(side_effect=require_rig_view_weight)
+    pipeline.transformer = transformer
+    monkeypatch.setattr(pipeline_cosmos3, "_is_rank_zero", lambda: False)
+
+    initial_weight = ("transformer.weight", torch.ones(2, 2))
+    with pytest.raises(ValueError, match="Incomplete multiview checkpoint"):
+        pipeline.load_weights(iter([initial_weight]))
+
+    assert pipeline.load_weights(iter([initial_weight, (rig_view_weight, torch.ones(2, 2))])) == {
+        initial_weight[0],
+        rig_view_weight,
+    }
+    transformer.validate_loaded_weights.reset_mock()
+    update = ("transformer.weight", torch.full((2, 2), 3.0))
+    assert pipeline.load_weights(iter([update])) == {update[0]}
+    transformer.validate_loaded_weights.assert_not_called()
+    torch.testing.assert_close(transformer.weight, update[1], rtol=0, atol=0)
+    torch.testing.assert_close(transformer.rig_view_embed.weight, torch.ones(2, 2), rtol=0, atol=0)
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_cosmos3_conditioning_with_encoder_fastpath(dtype):

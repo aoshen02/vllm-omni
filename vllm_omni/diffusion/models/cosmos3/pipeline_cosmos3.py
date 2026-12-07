@@ -1542,6 +1542,12 @@ class Cosmos3OmniDiffusersPipeline(
         loaded = loader.load_weights(_remapped_weights())
         self.transformer.post_load_weights()
         self.transformer.eval()
+
+        # A weight reload may deliver only one chunk of an already loaded model.
+        # The checks below require the keys of the entire initial checkpoint.
+        if getattr(self, "_initial_weights_loaded", False):
+            return loaded
+
         self.transformer.validate_loaded_weights(loaded)
         if getattr(self.transformer, "sound_gen", False):
             sound_markers = ("audio_proj_in.", "audio_proj_out.", "audio_modality_embed")
@@ -1557,7 +1563,7 @@ class Cosmos3OmniDiffusersPipeline(
                     f"the checkpoint is missing sound weights for {missing}. "
                     "Use a sound-capable transformer checkpoint."
                 )
-        if not getattr(self, "_initial_weights_loaded", False) and getattr(self.transformer, "action_gen", False):
+        if getattr(self.transformer, "action_gen", False):
             action_markers = ("action_proj_in.", "action_proj_out.", "action_modality_embed")
             missing = [
                 marker.rstrip(".")

@@ -202,7 +202,8 @@ class Gr00tN1d7Pipeline(nn.Module):
         target_model = getattr(self.policy, "model", self.policy)
         params = dict(target_model.named_parameters())
         buffers = dict(target_model.named_buffers())
-        loaded: set[str] = set()
+        # Validate the whole chunk before overwriting live weights.
+        pending_copies: list[tuple[str, torch.Tensor, torch.Tensor]] = []
         for raw_name, tensor in consumed:
             name = raw_name
             for prefix in ("policy.model.", "policy.", "model."):
@@ -212,12 +213,21 @@ class Gr00tN1d7Pipeline(nn.Module):
                         name = cand
                         break
             if name in params:
-                with torch.no_grad():
-                    params[name].copy_(tensor.to(device=params[name].device, dtype=params[name].dtype))
-                loaded.add(name)
+                target = params[name]
             elif name in buffers:
-                with torch.no_grad():
-                    buffers[name].copy_(tensor.to(device=buffers[name].device, dtype=buffers[name].dtype))
+                target = buffers[name]
+            else:
+                continue
+            if tensor.shape != target.shape:
+                raise ValueError(
+                    f"GR00T weight {name!r} has shape {tuple(tensor.shape)}, expected {tuple(target.shape)}."
+                )
+            pending_copies.append((name, target, tensor))
+
+        loaded: set[str] = set()
+        with torch.no_grad():
+            for name, target, tensor in pending_copies:
+                target.copy_(tensor.to(device=target.device, dtype=target.dtype))
                 loaded.add(name)
         return loaded
 

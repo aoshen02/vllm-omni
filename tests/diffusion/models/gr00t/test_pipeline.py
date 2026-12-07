@@ -92,6 +92,50 @@ def test_pipeline_initializes_local_policy():
     assert pipeline.load_weights(iter(())) == set()
 
 
+@pytest.mark.parametrize("name", ["weight", "running_stats"])
+def test_load_weights_rejects_broadcastable_shape(name: str):
+    pipeline = _pipeline()
+    model = nn.Linear(3, 2, bias=False)
+    model.register_buffer("running_stats", torch.zeros(2, 3))
+    pipeline.policy.model = model
+    target = getattr(model, name)
+    original = target.detach().clone()
+    weight_name = f"policy.model.{name}"
+
+    with pytest.raises(ValueError, match=rf"{name}.*shape"):
+        pipeline.load_weights(iter([(weight_name, torch.ones(1, 3))]))
+
+    torch.testing.assert_close(target, original, rtol=0, atol=0)
+
+    assert pipeline.load_weights(iter([(weight_name, torch.ones(2, 3))])) == {name}
+    torch.testing.assert_close(target, torch.ones_like(target), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("valid_name", "invalid_name"),
+    [("weight", "running_stats"), ("running_stats", "weight")],
+)
+def test_load_weights_validates_chunk_before_copying(valid_name: str, invalid_name: str):
+    pipeline = _pipeline()
+    model = nn.Linear(3, 2, bias=False)
+    model.register_buffer("running_stats", torch.zeros(2, 3))
+    pipeline.policy.model = model
+    original = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+
+    valid_weight = (f"policy.model.{valid_name}", torch.full((2, 3), 2.0))
+    invalid_weight = (f"policy.model.{invalid_name}", torch.full((1, 3), 3.0))
+    with pytest.raises(ValueError, match=rf"{invalid_name}.*shape"):
+        pipeline.load_weights(iter([valid_weight, invalid_weight]))
+
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, original[name], rtol=0, atol=0)
+
+    corrected_weight = (f"policy.model.{invalid_name}", torch.full((2, 3), 3.0))
+    assert pipeline.load_weights(iter([valid_weight, corrected_weight])) == {valid_name, invalid_name}
+    torch.testing.assert_close(getattr(model, valid_name), valid_weight[1], rtol=0, atol=0)
+    torch.testing.assert_close(getattr(model, invalid_name), corrected_weight[1], rtol=0, atol=0)
+
+
 def test_forward_returns_dict_actions_in_output():
     pipeline = _pipeline()
     req = OmniDiffusionRequest(
