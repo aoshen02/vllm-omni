@@ -149,7 +149,7 @@ async def update_weights(request: Request):
         )
 
     update_info = body.get("update_info")
-    if update_info is None:
+    if not isinstance(update_info, dict):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST,
             detail="Missing 'update_info' in request body",
@@ -159,6 +159,8 @@ async def update_weights(request: Request):
         engine = _get_engine_client(request)
         await engine.update_weights(update_info)
         return JSONResponse(content={"message": "Weights updated"})
+    except PolicyRolloutBusyError as err:
+        return JSONResponse(content={"error": str(err)}, status_code=HTTPStatus.CONFLICT)
     except Exception as err:
         logger.exception("Failed to update weights")
         return JSONResponse(

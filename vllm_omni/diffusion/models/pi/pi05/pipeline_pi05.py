@@ -87,6 +87,13 @@ class Pi05Pipeline(nn.Module):
     _reload_keys: set[str] | None = None
     _needs_full_reload = False
 
+    def policy_rollout_spec(self) -> dict:
+        return {
+            "action_shape": (self.model.action_horizon, self.model.action_dim),
+            "image_resolution": self.config.image_resolution,
+            "num_inference_steps": self.model.num_inference_steps,
+        }
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
         self.od_config = od_config
@@ -199,6 +206,10 @@ class Pi05Pipeline(nn.Module):
         filled = self.model.load_weights(weight_list, strict=False, allowed_keys=self._checkpoint_keys)
         self._reload_keys.update(filled)
         return {f"model.{k}" for k in filled}
+
+    def require_full_weight_reload(self) -> None:
+        self._needs_full_reload = True
+        self._reload_keys = None
 
     def end_inplace_weight_update(self, *, commit: bool) -> bool:
         """After a possibly partial write, require one complete recovery session."""

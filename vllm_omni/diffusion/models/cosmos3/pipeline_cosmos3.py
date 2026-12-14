@@ -1149,6 +1149,11 @@ class Cosmos3OmniDiffusersPipeline(
 
     policy_rollout_inputs = ("raw",)
 
+    def policy_rollout_spec(self) -> dict | None:
+        if self.is_distilled_model or not getattr(self.transformer, "action_gen", False):
+            return None
+        return {}
+
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]

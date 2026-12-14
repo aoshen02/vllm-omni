@@ -14,6 +14,7 @@ from vllm_omni.diffusion.output_formatter import _build_multimodal_output, norma
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.entrypoints.serve.policy_batch_api import _build_sampling_params, router
 from vllm_omni.entrypoints.serve.weight_transfer_api import router as weight_router
+from vllm_omni.inputs.data import PolicyRolloutBusyError
 from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
 from vllm_omni.worker.base import OmniGPUWorkerBase
 
@@ -42,7 +43,6 @@ async def test_batch_step_checks_version_after_pause(expected):
     engine._committed_update_ids = {"committed": "7"}
     engine._weight_version = "7"
     engine._policy_readers = 0
-    engine._policy_update_starting = False
     engine._check_frontend_admission = parked.set
     engine._process_orchestrator_results = outputs
     engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
@@ -117,7 +117,6 @@ async def test_rollout_waits_for_weight_commit():
     engine = get_async_omni_instance(fake_add_request=submit)
     engine._weight_version = "7"
     engine._policy_readers = 0
-    engine._policy_update_starting = False
     engine._weight_transfer_rpc = rpc
     engine._check_frontend_admission = parked.set
     engine._process_orchestrator_results = outputs
@@ -139,6 +138,149 @@ async def test_rollout_waits_for_weight_commit():
         result = await asyncio.wait_for(request, 5)
     assert result.status_code == 200 and result.json()["actual_policy_version"] == "8"
     assert versions == ["8"]
+
+
+@pytest.mark.asyncio
+async def test_lost_finish_reply_requires_full_checkpoint_on_committed_replica():
+    from vllm_omni.diffusion.models.pi.pi05.pipeline_pi05 import Pi05Pipeline
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    pipeline = object.__new__(Pi05Pipeline)
+    pipeline._checkpoint_keys = {"a", "b"}
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = object.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = pipeline
+    worker.weight_transfer_engine = Mock(spec=["reset_weight_update_target"])
+    worker._weight_update_active = False
+    engine = get_async_omni_instance()
+    engine.engine.stage_configs = [SimpleNamespace(stage_type="diffusion")]
+    engine._weight_transfer_stage_ids = lambda: [0]
+    lost = True
+
+    async def rpc(method, args, **kwargs):
+        nonlocal lost
+        result = getattr(worker, method)(*args)
+        if method == "finish_weight_update" and lost:
+            lost = False
+            return [[result, {"error": "lost reply"}]]
+        return [[result]]
+
+    engine.collective_rpc = rpc
+    for session, error in [("first", "lost reply"), ("incomplete", "tensors missing")]:
+        await engine.start_weight_update(session)
+        pipeline._reload_keys = {"a"}
+        with pytest.raises(RuntimeError, match=error):
+            await engine.finish_weight_update(update_id=session)
+        assert engine._policy_reload_required
+        assert engine.get_weight_version() == "0"
+    await engine.start_weight_update("full")
+    pipeline._reload_keys = {"a", "b"}
+    await engine.finish_weight_update(update_id="full")
+    assert engine.get_weight_version() == "1"
+    assert not engine._policy_reload_required
+
+
+@pytest.mark.asyncio
+async def test_lost_abort_retried_before_next_start():
+    engine = get_async_omni_instance()
+    rpc = AsyncMock(side_effect=[[None], RuntimeError("chunk failed"), RuntimeError("abort lost"), [False], [None]])
+    engine._weight_transfer_rpc = rpc
+    await engine.start_weight_update("lost")
+    with pytest.raises(PolicyRolloutBusyError):
+        await engine.update_weights({"update_id": "foreign"})
+    with pytest.raises(RuntimeError, match="chunk failed"):
+        await engine.update_weights({})
+    assert engine._policy_reload_required
+    assert (await engine.abort_weight_update("lost"))["outcome"] == "RELOAD_REQUIRED"
+    await engine.start_weight_update("next")
+    assert [call.args for call in rpc.await_args_list[-2:]] == [
+        ("abort_weight_update", ("lost",)),
+        ("start_weight_update_with_id", ("next",)),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "distilled", "action_gen", "enabled"),
+    [
+        ("Cosmos3OmniDiffusersPipeline", False, True, True),
+        ("Cosmos3OmniDiffusersPipeline", True, True, False),
+        ("Cosmos3OmniDiffusersPipeline", False, False, False),
+        ("Cosmos3MultiviewPipeline", False, True, False),
+        ("Cosmos3NanoSimBimanualPipeline", False, True, False),
+    ],
+)
+async def test_cosmos_policy_depends_on_loaded_checkpoint(model, distilled, action_gen, enabled):
+    import torch
+
+    from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    config = SimpleNamespace(model_class_name=model)
+    pipeline = object.__new__(resolve_pipeline_cls(config))
+    torch.nn.Module.__init__(pipeline)
+    pipeline.is_distilled_model = distilled
+    pipeline.transformer = SimpleNamespace(action_gen=action_gen)
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = object.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = pipeline
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: config
+    engine.engine.stage_configs = [SimpleNamespace(stage_type="diffusion", weight_transfer_config=None)]
+    engine.collective_rpc = AsyncMock(return_value=[[worker.get_policy_rollout_spec()]])
+    engine.generate = Mock(side_effect=AssertionError("unsupported model executed"))
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = engine
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        caps = (await client.get("/v1/rl/capabilities")).json()
+        assert caps["eval"] is enabled
+        if not enabled:
+            result = await client.post("/v1/realtime/batch_step", json={"items": [{"robot_obs": {}}]})
+            assert result.status_code == 422
+            engine.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("lang_tokens", [[1.5]]),
+        ("lang_masks", [[True, True]]),
+        ("image_masks", [[False, True]]),
+        ("images", []),
+        ("images", [[[[[0.0]]]]]),
+        ("noise", [[[0.0, 0.0]]]),
+        ("noise", [[[float("inf")]]]),
+        ("step_noises", [[[[0.0]]]]),
+        ("sigmas", [-0.1, 0.0]),
+        ("sigmas", [0.0, float("nan")]),
+        ("sigmas", [[0.0]]),
+    ],
+)
+async def test_bad_training_tensors_rejected_before_generate(key, bad):
+    import msgpack
+
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = AsyncMock(
+        return_value={"action_shape": (1, 1), "image_resolution": (1, 1), "num_inference_steps": 2}
+    )
+    engine.generate = Mock(side_effect=AssertionError("invalid input executed"))
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = engine
+    data = {"lang_tokens": [[1]], "lang_masks": [[True]], "images": [[[[[0]], [[0]], [[0]]]]], "image_masks": [[True]]}
+    data[key] = bad
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/realtime/batch_step",
+            content=msgpack.packb({"preprocessed_inputs": data}),
+            headers={"Content-Type": "application/msgpack"},
+        )
+        assert response.status_code == 400
+        assert key in response.text
+        engine.generate.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -204,7 +346,6 @@ async def test_uncertain_rollback_blocks_old_policy(cleanup_raises, worker_cls):
     engine._active_update_id = "next"
     engine._weight_version = "7"
     engine._policy_readers = 0
-    engine._policy_update_starting = False
     engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Gr00tN1d7Pipeline")
 
     async def rpc(method, args=()):
@@ -226,3 +367,77 @@ async def test_uncertain_rollback_blocks_old_policy(cleanup_raises, worker_cls):
     assert response.json()["weight_version"] == "7"
     assert (response.json()["outcome"], rollout.status_code) == ("RELOAD_REQUIRED", 503)
     submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["start_weight_update_with_id", "update_weights", "finish_weight_update", "abort_weight_update"]
+)
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_failed_publication_does_not_wait_for_trainer_abort(failure, error):
+    engine = get_async_omni_instance()
+    engine._policy_readers = 0
+    engine._policy_reload_required = failure == "finish_weight_update"
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    # One replica may have started before the other failed. Do not rely on
+    # the trainer surviving long enough to submit a separate abort.
+    active = set()
+    failed = False
+
+    async def rpc(method, args=()):
+        nonlocal failed
+        if method == "start_weight_update_with_id":
+            assert not active
+            active.add(0)
+        if method == failure and not failed:
+            failed = True
+            raise error("lost reply")
+        if method == "start_weight_update_with_id":
+            active.add(1)
+        if method == "abort_weight_update":
+            assert args == ("broken",)
+            active.clear()
+            return [True, False]
+        if method == "finish_weight_update":
+            active.clear()
+        return [None, None]
+
+    engine._weight_transfer_rpc = rpc
+    with pytest.raises(error, match="lost reply"):
+        await engine.start_weight_update("broken")
+        if failure == "abort_weight_update":
+            await engine.abort_weight_update("broken")
+        await engine.update_weights({})
+        await engine.finish_weight_update("bad", "broken")
+
+    assert engine.get_weight_version() == "0"
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = engine
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await asyncio.wait_for(
+            client.post("/v1/realtime/batch_step", json={"items": [{"robot_obs": {}}], "expected_policy_version": "0"}),
+            2,
+        )
+        assert response.status_code == 503
+    await engine.start_weight_update("recovery")
+    await engine.update_weights({})
+    await engine.finish_weight_update("1", "recovery")
+    assert engine.get_weight_version() == "1"
+    assert not engine._policy_reload_required and not active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("steps", [True, 2.5, 0, -1, "3"])
+async def test_invalid_policy_steps_rejected_before_execution(steps):
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    app = FastAPI()
+    app.include_router(router)
+    app.state.engine_client = engine
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/v1/realtime/batch_step", json={"items": [{"robot_obs": {}}], "num_inference_steps": steps}
+        )
+    assert response.status_code == 400
+    assert "num_inference_steps" in response.text

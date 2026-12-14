@@ -1140,6 +1140,14 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
+    def get_policy_rollout_spec(self) -> dict | None:
+        """Only an explicitly opted-in pipeline can describe its loaded checkpoint."""
+        pipeline = self.model_runner.pipeline
+        if "policy_rollout_inputs" not in vars(type(pipeline)):
+            return None
+        describe = getattr(pipeline, "policy_rollout_spec", None)
+        return describe() if describe is not None else {}
+
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
         if self.weight_transfer_engine is None:
@@ -1157,6 +1165,11 @@ class DiffusionWorker:
             init_info = init_info.init_info
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
+
+    def require_full_weight_reload(self) -> None:
+        require_reload = getattr(self.model_runner.pipeline, "require_full_weight_reload", None)
+        if require_reload is not None:
+            require_reload()
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""

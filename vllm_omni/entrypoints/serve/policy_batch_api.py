@@ -25,6 +25,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.models.pi.common.pipeline import resolve_num_inference_steps
 from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
@@ -100,15 +101,25 @@ def _get_weight_version(engine: Any) -> str:
     return str(getattr(engine, "_weight_version", "0"))
 
 
-def _policy_pipeline(engine) -> type | None:
+async def _policy_pipeline(engine, *, tensor_inputs: bool = False) -> tuple[type | None, dict]:
     config = engine.get_diffusion_od_config()
-    return resolve_pipeline_cls(config) if config is not None else None
+    pipeline = resolve_pipeline_cls(config) if config is not None else None
+    if pipeline is None or "policy_rollout_inputs" not in vars(pipeline):
+        return None, {}
+    # Cosmos action support depends on the loaded checkpoint. For Pi05 only
+    # requests with tensors need the deployed dimensions and default steps.
+    if not hasattr(pipeline, "policy_rollout_spec") or (
+        "trace" in pipeline.policy_rollout_inputs and not tensor_inputs
+    ):
+        return pipeline, {}
+    spec = await engine.get_policy_rollout_spec()
+    return (pipeline, spec) if spec is not None else (None, {})
 
 
 @router.get("/v1/rl/capabilities")
 async def get_rl_capabilities(request: Request):
     engine = _get_engine_client(request)
-    pipeline = _policy_pipeline(engine)
+    pipeline, _ = await _policy_pipeline(engine)
     inputs = getattr(pipeline, "policy_rollout_inputs", ())
     return JSONResponse(
         content={
@@ -146,6 +157,55 @@ async def _decode_batch_body(request: Request) -> tuple[dict[str, Any], bool]:
     return body, use_msgpack_resp
 
 
+def _validate_policy_tensors(params: OmniDiffusionSamplingParams, batch: int, spec: dict) -> None:
+    extra = params.extra_args
+    data = extra.get("preprocessed_inputs")
+    if data is None and "noise" not in extra:
+        return
+
+    def tensor(name: str, value: Any, *shapes: tuple[int, ...]) -> np.ndarray:
+        array = np.asarray(value)
+        if array.shape not in shapes or array.dtype.kind not in "biuf":
+            raise ValueError(f"{name} must be numeric with shape {shapes}")
+        if not np.isfinite(array.astype(np.float32, copy=False)).all():
+            raise ValueError(f"{name} must contain finite values")
+        return array
+
+    if data is None:
+        if spec:
+            tensor("noise", extra["noise"], (batch, *spec["action_shape"]))
+        elif not np.isfinite(extra["noise"]).all():
+            raise ValueError("noise must contain finite values")
+        return
+
+    tokens = np.asarray(data["lang_tokens"])
+    if not tokens.shape[1] or tokens.dtype.kind not in "iu" or (tokens < 0).any():
+        raise ValueError("lang_tokens must contain nonnegative integer token IDs")
+    tensor("lang_masks", data.get("lang_masks"), tokens.shape)
+    images, masks = data.get("images"), data.get("image_masks")
+    if (
+        not isinstance(images, (list, np.ndarray))
+        or not isinstance(masks, (list, np.ndarray))
+        or not len(images)
+        or len(images) != len(masks)
+    ):
+        raise ValueError("images and image_masks must have the same nonzero number of views")
+    for image, mask in zip(images, masks, strict=True):
+        tensor("images", image, (batch, 3, *spec["image_resolution"]))
+        tensor("image_masks", mask, (batch,))
+
+    steps = params.num_inference_steps or spec["num_inference_steps"]
+    shape = (batch, *spec["action_shape"])
+    if data.get("noise") is not None:
+        tensor("noise", data["noise"], shape)
+    if data.get("step_noises") is not None:
+        tensor("step_noises", data["step_noises"], (steps, *shape))
+    if data.get("sigmas") is not None:
+        sigmas = tensor("sigmas", data["sigmas"], (steps,), (batch, steps))
+        if (sigmas < 0).any():
+            raise ValueError("sigmas must be nonnegative")
+
+
 def _build_sampling_params(
     body: dict[str, Any], *, raw_batch: bool = False
 ) -> tuple[OmniDiffusionSamplingParams, list[str]]:
@@ -179,10 +239,12 @@ def _build_sampling_params(
 
     sp_kwargs: dict[str, Any] = {"extra_args": extra_args}
     if body.get("num_inference_steps") is not None:
-        sp_kwargs["num_inference_steps"] = int(body["num_inference_steps"])
+        sp_kwargs["num_inference_steps"] = body["num_inference_steps"]
     if body.get("seed") is not None:
         sp_kwargs["seed"] = int(body["seed"])
-    return OmniDiffusionSamplingParams(**sp_kwargs), item_ids
+    params = OmniDiffusionSamplingParams(**sp_kwargs)
+    resolve_num_inference_steps(params)
+    return params, item_ids
 
 
 def _format_batch_response(
@@ -255,10 +317,13 @@ def _format_batch_response(
 async def realtime_batch_step(request: Request):
     body, use_msgpack_resp = await _decode_batch_body(request)
     engine = _get_engine_client(request)
-    inputs = getattr(_policy_pipeline(engine), "policy_rollout_inputs", ())
     preprocessed = body.get("preprocessed_inputs")
     if preprocessed is not None and not isinstance(preprocessed, dict):
         raise HTTPException(400, "preprocessed_inputs must be a mapping")
+    items = body.get("items")
+    has_noise = isinstance(items, list) and any(isinstance(item, dict) and "noise" in item for item in items)
+    pipeline, spec = await _policy_pipeline(engine, tensor_inputs=preprocessed is not None or has_noise)
+    inputs = getattr(pipeline, "policy_rollout_inputs", ())
     kind = "preprocessed" if preprocessed is not None else "raw"
     if kind not in inputs:
         raise HTTPException(422, f"This pipeline does not support {kind} policy inputs")
@@ -270,7 +335,11 @@ async def realtime_batch_step(request: Request):
     binding = PolicyVersionBinding(None if expected_version is None else str(expected_version))
 
     request_id = str(body.get("request_id") or f"batch-step-{uuid.uuid4().hex}")
-    sampling_params, item_ids = _build_sampling_params(body, raw_batch="raw_batch" in inputs)
+    try:
+        sampling_params, item_ids = _build_sampling_params(body, raw_batch="raw_batch" in inputs)
+        _validate_policy_tensors(sampling_params, len(item_ids), spec)
+    except (ValueError, TypeError, OverflowError) as err:
+        raise HTTPException(400, str(err)) from err
     num_stages = len(getattr(engine, "stage_list", [None])) or 1
 
     result = None

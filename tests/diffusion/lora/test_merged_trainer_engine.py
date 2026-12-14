@@ -38,6 +38,18 @@ from vllm_omni.lora.weight_transfer import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def _diffusion_worker(engine, model):
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = object.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = model
+    worker.weight_transfer_engine = engine
+    worker._weight_update_active = False
+    return worker
+
+
 def _fake_cuda_ipc_args(
     tensor: torch.Tensor,
     *,
@@ -544,7 +556,6 @@ def test_trainer_aborts_remote_worker_without_committing_on_interrupted_rpc(
     for both a standard 4-method VLLMWeightSyncClient (abort sentinel) and a client
     exposing an explicit abort_weight_update() method, with an existing merged adapter live.
     """
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -574,9 +585,7 @@ def test_trainer_aborts_remote_worker_without_committing_on_interrupted_rpc(
         worker_engine.lora_manager = manager
         monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
-        worker = object.__new__(DiffusionWorker)
-        worker.weight_transfer_engine = worker_engine
-        worker._weight_update_active = False
+        worker = _diffusion_worker(worker_engine, model)
 
         exported: dict[bytes, torch.Tensor] = {}
 
@@ -721,8 +730,6 @@ def test_trainer_aborts_remote_worker_without_committing_on_interrupted_rpc(
 
 
 def test_trainer_does_not_abort_unrelated_already_active_session(monkeypatch):
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
-
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
@@ -739,9 +746,7 @@ def test_trainer_does_not_abort_unrelated_already_active_session(monkeypatch):
             WeightTransferConfig(backend="omni_lora_ipc"), VllmConfig(), torch.device("cpu"), model
         )
         worker_engine.lora_manager = manager
-        worker = object.__new__(DiffusionWorker)
-        worker.weight_transfer_engine = worker_engine
-        worker._weight_update_active = False
+        worker = _diffusion_worker(worker_engine, model)
 
         # Pre-existing active session owned by another caller.
         worker.start_weight_update()
@@ -805,8 +810,6 @@ def test_trainer_http_client_start_failure_never_aborts_other_session(
     import requests
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
 
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
-
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
@@ -823,9 +826,7 @@ def test_trainer_http_client_start_failure_never_aborts_other_session(
             WeightTransferConfig(backend="omni_lora_ipc"), VllmConfig(), torch.device("cpu"), model
         )
         worker_engine.lora_manager = manager
-        worker = object.__new__(DiffusionWorker)
-        worker.weight_transfer_engine = worker_engine
-        worker._weight_update_active = False
+        worker = _diffusion_worker(worker_engine, model)
 
         # Pre-existing active session owned by another caller (empty or already staged).
         worker.start_weight_update()
@@ -897,15 +898,18 @@ def test_trainer_http_client_start_failure_never_aborts_other_session(
             assert "other_caller" in worker_engine._staged.tensors
 
 
-def test_trainer_http_client_successful_update_without_insecure_serialization(monkeypatch):
-    """Real HTTPVLLMWeightSyncClient publishes JSON-safe handles with VLLM_ALLOW_INSECURE_SERIALIZATION=0."""
-    import json
-
+@pytest.mark.parametrize("named", [False, True])
+def test_trainer_http_client_successful_update_without_insecure_serialization(monkeypatch, named):
+    """Run the real trainer through the HTTP router and AsyncOmni, mocking only IPC and transport."""
     import requests
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
     from vllm import envs as vllm_envs
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
 
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from tests.entrypoints.test_async_omni import get_async_omni_instance
+    from vllm_omni.entrypoints.serve.weight_transfer_api import router
+    from vllm_omni.lora.weight_transfer import OmniHTTPWeightSyncClient
 
     monkeypatch.setattr(vllm_envs, "VLLM_ALLOW_INSECURE_SERIALIZATION", False)
     for mod in (linear, parameter):
@@ -930,9 +934,7 @@ def test_trainer_http_client_successful_update_without_insecure_serialization(mo
         worker_engine.lora_manager = manager
         monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
-        worker = object.__new__(DiffusionWorker)
-        worker.weight_transfer_engine = worker_engine
-        worker._weight_update_active = False
+        worker = _diffusion_worker(worker_engine, model)
 
         exported: dict[bytes, torch.Tensor] = {}
 
@@ -951,29 +953,23 @@ def test_trainer_http_client_successful_update_without_insecure_serialization(mo
 
         posted_update_bodies: list[dict[str, Any]] = []
 
-        def fake_post(url: str, json_body: dict[str, Any] | None = None, **kwargs):
-            payload_json = kwargs.get("json", json_body)
-            # Round-trip through JSON to guarantee pure JSON wire compatibility (no pickle).
-            wire_body = json.loads(json.dumps(payload_json)) if payload_json is not None else None
-            path = url.rsplit("/", 1)[-1]
-            resp = requests.Response()
-            resp.url = url
-            resp.status_code = 200
-            resp._content = b'{"message":"ok"}'
-            if path == "init_weight_transfer_engine":
-                worker.init_weight_transfer_engine(wire_body["init_info"])
-            elif path == "start_weight_update":
-                worker.start_weight_update()
-            elif path == "update_weights":
-                posted_update_bodies.append(wire_body)
-                worker.update_weights(wire_body["update_info"])
-            elif path == "finish_weight_update":
-                worker.finish_weight_update()
-            else:
-                raise AssertionError(f"Unexpected HTTP route: {path}")
-            return resp
+        async def rpc(method, args=()):
+            return [getattr(worker, method)(*args)]
 
-        monkeypatch.setattr(requests, "post", fake_post)
+        engine = get_async_omni_instance()
+        engine._weight_transfer_rpc = rpc
+        app = FastAPI()
+        app.state.engine_client = engine
+        app.include_router(router)
+        http = TestClient(app)
+
+        def post(url, json, timeout):
+            if url.endswith("/update_weights"):
+                posted_update_bodies.append(json)
+            return http.post(url, json=json)
+
+        monkeypatch.setattr(requests, "post", post)
+        client_cls = OmniHTTPWeightSyncClient if named else HTTPVLLMWeightSyncClient
 
         gen = torch.Generator().manual_seed(77)
         lora_a = torch.randn(2, 4, generator=gen)
@@ -999,14 +995,16 @@ def test_trainer_http_client_successful_update_without_insecure_serialization(mo
                 ipc_collect_fn=lambda: None,
                 synchronize_fn=lambda: None,
             ),
-            client=HTTPVLLMWeightSyncClient("http://127.0.0.1:8000"),
+            client=client_cls("http://testserver"),
             source=source,
         )
 
         trainer.send_weights()
 
+        assert engine.get_weight_version() == "1"
         assert len(posted_update_bodies) == 1
         update_info = posted_update_bodies[0]["update_info"]
+        assert ("update_id" in update_info) is named
         assert "ipc_handles_wire" in update_info
         assert "ipc_handles" not in update_info
         assert "ipc_handles_pickled" not in update_info
@@ -1168,7 +1166,6 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
 
     import requests
 
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
     from vllm_omni.lora.weight_transfer import OmniHTTPWeightSyncClient
     from vllm_omni.worker.base import OmniGPUWorkerBase
 
@@ -1202,9 +1199,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
         if worker_kind == "diffusion":
-            worker = object.__new__(DiffusionWorker)
-            worker.weight_transfer_engine = worker_engine
-            worker._weight_update_active = False
+            worker = _diffusion_worker(worker_engine, model)
         else:
             worker = object.__new__(OmniGPUWorkerBase)
             worker.vllm_config = vllm_config
@@ -1266,6 +1261,8 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
                         resp.status_code = 500
                         resp.reason = "Internal Server Error"
                         resp._content = str(exc).encode("utf-8")
+                elif path == "abort_weight_update":
+                    assert worker.abort_weight_update(update_id=wire_body["update_id"])
                 elif path == "finish_weight_update":
                     worker.finish_weight_update()
                 else:
@@ -1387,7 +1384,6 @@ def test_trainer_mismatched_update_id_preserves_other_session(
 
     import requests
 
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
     from vllm_omni.lora.weight_transfer import OmniHTTPWeightSyncClient
     from vllm_omni.worker.base import OmniGPUWorkerBase
 
@@ -1417,9 +1413,7 @@ def test_trainer_mismatched_update_id_preserves_other_session(
                 super().close()
 
         if worker_kind == "diffusion":
-            worker = object.__new__(DiffusionWorker)
-            worker.weight_transfer_engine = worker_engine
-            worker._weight_update_active = False
+            worker = _diffusion_worker(worker_engine, model)
         else:
             worker = object.__new__(OmniGPUWorkerBase)
             worker.vllm_config = vllm_config
@@ -1462,6 +1456,10 @@ def test_trainer_mismatched_update_id_preserves_other_session(
                     resp._content = str(exc).encode("utf-8")
                     return resp
                 raise AssertionError("start_weight_update_with_id should have raised already active")
+            if path == "abort_weight_update":
+                assert worker.abort_weight_update(update_id=json["update_id"]) is False
+                resp.status_code = 409
+                return resp
             if path == "update_weights":
                 try:
                     worker.update_weights(json["update_info"])
@@ -1538,7 +1536,6 @@ def test_mismatched_chunk_update_id_rejected_without_closing_active_session(
     from contextlib import ExitStack
     from types import SimpleNamespace
 
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
     from vllm_omni.lora.weight_transfer import MergedLoRAUpdateIDMismatchError
     from vllm_omni.worker.base import OmniGPUWorkerBase
 
@@ -1571,9 +1568,7 @@ def test_mismatched_chunk_update_id_rejected_without_closing_active_session(
                 super().close()
 
         if worker_kind == "diffusion":
-            worker = object.__new__(DiffusionWorker)
-            worker.weight_transfer_engine = engine
-            worker._weight_update_active = False
+            worker = _diffusion_worker(engine, model)
         else:
             worker = object.__new__(OmniGPUWorkerBase)
             worker.vllm_config = vllm_config
