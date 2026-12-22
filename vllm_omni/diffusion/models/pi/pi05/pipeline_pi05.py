@@ -91,6 +91,7 @@ class Pi05Pipeline(nn.Module):
         return {
             "action_shape": (self.model.action_horizon, self.model.action_dim),
             "image_resolution": self.config.image_resolution,
+            "max_cameras": self.config.max_cameras,
             "num_inference_steps": self.model.num_inference_steps,
         }
 

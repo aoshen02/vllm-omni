@@ -112,6 +112,8 @@ For π0.5, `model_actions` always contains the model-space output.
 - With raw `items[].robot_obs`, `actions` contains the server's postprocessed
   actions. Use these directly.
 - With `preprocessed_inputs`, both fields contain the same model-space values.
+  Provide all `max_cameras` slots in both `images` and `image_masks`; mask
+  unused slots with `False` rather than omitting them.
   Apply the training adapter's output transform exactly once, including any
   unnormalization, relative-to-absolute conversion and action-dimension cropping.
   Set `return_trajectory_latents` to receive `chains` and `transition_logprobs`.
@@ -125,9 +127,15 @@ sequence numbers. A normal publication may update a subset of parameters;
 the publisher is responsible for sending the intended set. The version records
 a successful finish, not a checksum or an atomic commit across replicas.
 
-Within a running frontend, repeating a named start while active returns
-`IN_PROGRESS`. Replaying a committed ID at start or finish returns the recorded
-version. If a chunk's delivery is uncertain, abort and restart with a fresh ID
+The frontend reserves the initial version and every published version until
+restart. If finish returns 409 for a reused version, the session stays active
+and policy requests wait. Retry finish with a fresh version in the same
+session, or abort and check the recovery status.
+
+Repeating a named start returns `IN_PROGRESS` while active and the recorded
+version after publication. With no active update, retrying finish with the
+same ID and version (or no version) returns the original receipt.
+If a chunk's delivery is uncertain, abort and restart with a fresh ID
 instead of replaying the chunk. Explicitly abort an abandoned session even
 when the last RPC succeeded.
 

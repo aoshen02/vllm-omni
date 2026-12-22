@@ -94,13 +94,6 @@ def _encode_response(payload: dict[str, Any], use_msgpack: bool, status_code: in
     return JSONResponse(content=_to_jsonable(payload), status_code=status_code)
 
 
-def _get_weight_version(engine: Any) -> str:
-    getter = getattr(engine, "get_weight_version", None)
-    if callable(getter):
-        return str(getter())
-    return str(getattr(engine, "_weight_version", "0"))
-
-
 async def _policy_pipeline(engine, *, tensor_inputs: bool = False) -> tuple[type | None, dict]:
     config = engine.get_diffusion_od_config()
     pipeline = resolve_pipeline_cls(config) if config is not None else None
@@ -131,7 +124,7 @@ async def get_rl_capabilities(request: Request):
             "weight_reload": bool(
                 inputs and getattr(pipeline, "supports_weight_reload", False) and engine.weight_transfer_enabled
             ),
-            "weight_version": _get_weight_version(engine),
+            "weight_version": await engine.get_weight_version(),
             "response_transports": ["msgpack", "json"],
         }
     )
@@ -190,6 +183,8 @@ def _validate_policy_tensors(params: OmniDiffusionSamplingParams, batch: int, sp
         or len(images) != len(masks)
     ):
         raise ValueError("images and image_masks must have the same nonzero number of views")
+    if len(images) != spec["max_cameras"]:
+        raise ValueError(f"images and image_masks must contain {spec['max_cameras']} camera slots")
     for image, mask in zip(images, masks, strict=True):
         tensor("images", image, (batch, 3, *spec["image_resolution"]))
         tensor("image_masks", mask, (batch,))

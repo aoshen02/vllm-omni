@@ -254,10 +254,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 if self._policy_reload_required:
                     raise PolicyRolloutBusyError("Policy unavailable until a complete weight reload succeeds")
-                policy_version.actual = self.get_weight_version()
-                if policy_version.expected is not None and policy_version.expected != policy_version.actual:
-                    raise PolicyVersionMismatchError
+                # Reserve the reader before resolving the version: an async
+                # getter may yield to a publisher before dispatch.
                 self._policy_readers += 1
+                try:
+                    policy_version.actual = await self.get_weight_version()
+                    if policy_version.expected is not None and policy_version.expected != policy_version.actual:
+                        raise PolicyVersionMismatchError
+                except BaseException:
+                    self._policy_readers -= 1
+                    raise
             if not streaming_input:
                 self._admitting = getattr(self, "_admitting", 0) + 1
         admitting = not streaming_input
@@ -1846,8 +1852,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
-    def get_weight_version(self) -> str:
-        """Return the last committed policy weight version."""
+    async def get_weight_version(self) -> str:
+        """Return the committed version to the upstream EngineClient API."""
+        return self._committed_weight_version()
+
+    def _committed_weight_version(self) -> str:
+        """Return the last committed policy version, even during an update."""
         return str(getattr(self, "_weight_version", "0"))
 
     _active_update_id: str | None = None
@@ -1858,6 +1868,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     @cached_property
     def _weight_update_lock(self) -> asyncio.Lock:
         return asyncio.Lock()
+
+    @cached_property
+    def _committed_update_ids(self) -> dict[str, str]:
+        return {}
+
+    @cached_property
+    def _published_weight_versions(self) -> set[str]:
+        return {self._committed_weight_version()}
 
     def _check_update_owner(self, update_id: str | None) -> None:
         owner = "__unnamed__" if update_id is None else update_id
@@ -1910,10 +1928,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if not isinstance(update_id, str) or not update_id.strip() or update_id == "__unnamed__":
                 raise ValueError("update_id must be a non-empty string")
             if active_id == update_id:
-                return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": update_id}
-            committed = getattr(self, "_committed_update_ids", {})
-            if update_id in committed:
-                return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
+                return {
+                    "outcome": "IN_PROGRESS",
+                    "weight_version": self._committed_weight_version(),
+                    "update_id": update_id,
+                }
+            if update_id in self._committed_update_ids:
+                return {
+                    "outcome": "COMMITTED",
+                    "weight_version": self._committed_update_ids[update_id],
+                    "update_id": update_id,
+                }
         if active_id is not None:
             raise PolicyRolloutBusyError("Another weight update is active")
         if getattr(self, "_policy_readers", 0):
@@ -1936,7 +1961,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.info("[%s] Weight update session started (update_id=%s)", self._name, self._active_update_id)
         return {
             "outcome": "IN_PROGRESS",
-            "weight_version": self.get_weight_version(),
+            "weight_version": self._committed_weight_version(),
             "update_id": self._active_update_id,
         }
 
@@ -1954,29 +1979,32 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         weight_version: str | None = None,
         update_id: str | None = None,
     ) -> dict[str, str]:
-        """Finish the current weight update session and commit actual weight_version (idempotent per update_id)."""
-        committed = getattr(self, "_committed_update_ids", None)
-        if committed is None:
-            committed = {}
-            self._committed_update_ids = committed
-        if update_id is not None and update_id in committed:
-            return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
+        """Publish a fresh version, or replay the result of a completed update."""
+        if self._active_update_id is None and update_id is not None and update_id in self._committed_update_ids:
+            version = self._committed_update_ids[update_id]
+            if weight_version is not None and str(weight_version) != version:
+                raise PolicyRolloutBusyError("This update was committed with another weight version")
+            return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
 
         self._check_update_owner(update_id)
+        version = str(weight_version) if weight_version is not None else ""
+        if not version.strip():
+            version = self._committed_weight_version()
+            while version in self._published_weight_versions:
+                version = str(int(version) + 1) if version.isdecimal() else f"{version}+1"
+        elif version in self._published_weight_versions:
+            # Keep admission closed until the owner retries with a fresh version or aborts.
+            raise PolicyRolloutBusyError("This weight version has already been published")
+
         await self._session_rpc("finish_weight_update")
-        if weight_version is not None and str(weight_version).strip():
-            new_ver = str(weight_version)
-        else:
-            cur = self.get_weight_version()
-            new_ver = str(int(cur) + 1) if cur.isdigit() else f"{cur}+1"
+        self._published_weight_versions.add(version)
+        self._weight_version = version
         self._policy_reload_required = False
-        self._weight_version = new_ver
-        eff_id = self._active_update_id
         if update_id is not None:
-            committed[update_id] = new_ver
+            self._committed_update_ids[update_id] = version
         await self._end_weight_update()
-        logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, new_ver)
-        return {"outcome": "COMMITTED", "weight_version": new_ver, "update_id": eff_id or ""}
+        logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, version)
+        return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id or "__unnamed__"}
 
     @_serialize_weight_update
     async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
@@ -1989,7 +2017,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         return {
             "outcome": "RELOAD_REQUIRED" if self._policy_reload_required else "ROLLED_BACK",
             "aborted": True,
-            "weight_version": self.get_weight_version(),
+            "weight_version": self._committed_weight_version(),
         }
 
     async def do_log_stats(self) -> None:

@@ -1001,7 +1001,7 @@ def test_trainer_http_client_successful_update_without_insecure_serialization(mo
 
         trainer.send_weights()
 
-        assert engine.get_weight_version() == "1"
+        assert http.get("/get_weight_version").json()["weight_version"] == "1"
         assert len(posted_update_bodies) == 1
         update_info = posted_update_bodies[0]["update_info"]
         assert ("update_id" in update_info) is named

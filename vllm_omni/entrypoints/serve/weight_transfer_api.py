@@ -237,6 +237,4 @@ async def abort_weight_update(request: Request):
 async def get_weight_version(request: Request):
     """Return the currently active committed policy weight version."""
     engine = _get_engine_client(request)
-    getter = getattr(engine, "get_weight_version", None)
-    ver = str(getter()) if callable(getter) else str(getattr(engine, "_weight_version", "0"))
-    return JSONResponse(content={"weight_version": ver})
+    return JSONResponse(content={"weight_version": await engine.get_weight_version()})

@@ -21,6 +21,149 @@ from vllm_omni.worker.base import OmniGPUWorkerBase
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def _policy_client(engine):
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(weight_router)
+    app.state.engine_client = engine
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+@pytest.mark.asyncio
+async def test_version_reuse_after_write_requires_recovery():
+    submit = AsyncMock()
+    engine = get_async_omni_instance(fake_add_request=submit)
+    engine._policy_readers = 0
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    rpc = AsyncMock(return_value=[False])  # In-place writes cannot be rolled back.
+    engine._weight_transfer_rpc = rpc
+    async with _policy_client(engine) as client:
+        await engine.start_weight_update("first")
+        await engine.update_weights({})
+        first = await engine.finish_weight_update("v1", "first")
+        rpc.reset_mock()
+        assert await engine.finish_weight_update("v1", "first") == first
+        assert await engine.finish_weight_update(update_id="first") == first
+        rpc.assert_not_awaited()
+
+        await engine.start_weight_update("second")
+        await engine.update_weights({})
+        rpc.reset_mock()
+        for session in ("second", "first"):
+            result = await client.post("/finish_weight_update", json={"update_id": session, "weight_version": "v1"})
+            assert result.status_code == 409
+        rpc.assert_not_awaited()
+        assert engine._active_update_id == "second"
+        parked = asyncio.Event()
+        engine._check_frontend_admission = parked.set
+        body = {"expected_policy_version": "v1", "items": [{"robot_obs": {}}]}
+        request = asyncio.create_task(client.post("/v1/realtime/batch_step", json=body))
+        await asyncio.wait_for(parked.wait(), 5)
+        assert not request.done()
+        assert (await engine.abort_weight_update("second"))["outcome"] == "RELOAD_REQUIRED"
+        assert (await asyncio.wait_for(request, 5)).status_code == 503
+        submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_version_reuse_rejects_history_and_skips_taken_auto_version():
+    engine = get_async_omni_instance()
+    engine._weight_transfer_rpc = AsyncMock()
+    await engine.start_weight_update("first")
+    await engine.update_weights({})
+    await engine.finish_weight_update("2", "first")
+    with pytest.raises(PolicyRolloutBusyError):
+        await engine.finish_weight_update("3", "first")
+    await engine.start_weight_update()
+    await engine.update_weights({})
+    with pytest.raises(PolicyRolloutBusyError):
+        await engine.finish_weight_update("0")
+    await engine.finish_weight_update("1")
+    await engine.start_weight_update("last")
+    await engine.update_weights({})
+    with pytest.raises(PolicyRolloutBusyError):
+        await engine.finish_weight_update("2", "last")
+    assert (await engine.finish_weight_update(update_id="last"))["weight_version"] == "3"
+
+
+@pytest.mark.asyncio
+async def test_async_policy_version_resolved_at_admission():
+    submit = AsyncMock()
+    engine = get_async_omni_instance(fake_add_request=submit)
+    engine._policy_readers = 0
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    engine.get_weight_version = AsyncMock(side_effect=["7", "8"])
+    async with _policy_client(engine) as client:
+        assert (await client.get("/v1/rl/capabilities")).json()["weight_version"] == "7"
+        body = {"expected_policy_version": "7", "items": [{"robot_obs": {}}]}
+        response = await client.post("/v1/realtime/batch_step", json=body)
+    assert response.status_code == 409
+    assert response.json()["actual_policy_version"] == "8"
+    assert engine.get_weight_version.await_count == 2
+    assert engine._policy_readers == 0
+    submit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_version_lookup_releases_reader():
+    reading = asyncio.Event()
+
+    async def get_version():
+        reading.set()
+        await asyncio.Event().wait()
+
+    engine = get_async_omni_instance()
+    engine._policy_readers = 0
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    engine.get_weight_version = get_version
+    engine._weight_transfer_rpc = AsyncMock()
+    async with _policy_client(engine) as client:
+        body = {"items": [{"robot_obs": {}}]}
+        request = asyncio.create_task(client.post("/v1/realtime/batch_step", json=body))
+        await asyncio.wait_for(reading.wait(), 5)
+        assert (await client.post("/start_weight_update", json={"update_id": "next"})).status_code == 409
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert (await client.post("/start_weight_update", json={"update_id": "next"})).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("slots", "views"), [(3, 2), (3, 4), (3, 3), (2, 2)])
+async def test_pi05_camera_slots_before_dispatch(slots, views):
+    from vllm_omni.diffusion.models.pi.pi05.config import Pi05Config
+    from vllm_omni.diffusion.models.pi.pi05.pipeline_pi05 import Pi05Pipeline
+
+    pipeline = object.__new__(Pi05Pipeline)
+    pipeline.config = Pi05Config(max_cameras=slots, image_resolution=(1, 1))
+    pipeline.model = SimpleNamespace(action_horizon=1, action_dim=1, num_inference_steps=2)
+    submit = AsyncMock()
+
+    async def outputs(*args):
+        yield SimpleNamespace(multimodal_output={"actions": [[1]]})
+
+    engine = get_async_omni_instance(fake_add_request=submit)
+    engine._policy_readers = 0
+    engine._process_orchestrator_results = outputs
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
+    engine.get_policy_rollout_spec = AsyncMock(return_value=pipeline.policy_rollout_spec())
+    data = {
+        "lang_tokens": [[1]],
+        "lang_masks": [[True]],
+        "images": [[[[[0]], [[0]], [[0]]]]] * views,
+        "image_masks": [[i < 2] for i in range(views)],
+    }
+    async with _policy_client(engine) as client:
+        response = await client.post("/v1/realtime/batch_step", json={"preprocessed_inputs": data})
+    if views != slots:
+        assert response.status_code == 400
+        assert "camera slots" in response.text
+        submit.assert_not_awaited()
+    else:
+        assert response.status_code == 200, response.text
+        submit.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expected", ["7", None])
 async def test_batch_step_checks_version_after_pause(expected):
@@ -28,7 +171,7 @@ async def test_batch_step_checks_version_after_pause(expected):
     versions = []
 
     async def submit(**kwargs):
-        versions.append(engine.get_weight_version())
+        versions.append(await engine.get_weight_version())
         replay = await client.post("/start_weight_update", json={"update_id": "committed"})
         assert replay.status_code == 200 and replay.json()["outcome"] == "COMMITTED"
         update = await client.post("/start_weight_update", json={"update_id": "next"})
@@ -109,7 +252,7 @@ async def test_rollout_waits_for_weight_commit():
             await acknowledge_start.wait()
 
     async def submit(**kwargs):
-        versions.append(engine.get_weight_version())
+        versions.append(await engine.get_weight_version())
 
     async def outputs(*args):
         yield SimpleNamespace(multimodal_output={"actions": [[1]]})
@@ -172,11 +315,11 @@ async def test_lost_finish_reply_requires_full_checkpoint_on_committed_replica()
         with pytest.raises(RuntimeError, match=error):
             await engine.finish_weight_update(update_id=session)
         assert engine._policy_reload_required
-        assert engine.get_weight_version() == "0"
+        assert await engine.get_weight_version() == "0"
     await engine.start_weight_update("full")
     pipeline._reload_keys = {"a", "b"}
     await engine.finish_weight_update(update_id="full")
-    assert engine.get_weight_version() == "1"
+    assert await engine.get_weight_version() == "1"
     assert not engine._policy_reload_required
 
 
@@ -264,7 +407,7 @@ async def test_bad_training_tensors_rejected_before_generate(key, bad):
     engine = get_async_omni_instance()
     engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="Pi05Pipeline")
     engine.get_policy_rollout_spec = AsyncMock(
-        return_value={"action_shape": (1, 1), "image_resolution": (1, 1), "num_inference_steps": 2}
+        return_value={"action_shape": (1, 1), "image_resolution": (1, 1), "max_cameras": 1, "num_inference_steps": 2}
     )
     engine.generate = Mock(side_effect=AssertionError("invalid input executed"))
     app = FastAPI()
@@ -292,7 +435,11 @@ async def test_capabilities_only_advertise_model_implementations(model, evaluate
     app = FastAPI()
     app.include_router(router)
     config = SimpleNamespace(model_class_name=model) if model else None
-    app.state.engine_client = SimpleNamespace(get_diffusion_od_config=lambda: config, weight_transfer_enabled=True)
+    app.state.engine_client = SimpleNamespace(
+        get_diffusion_od_config=lambda: config,
+        weight_transfer_enabled=True,
+        get_weight_version=AsyncMock(return_value="0"),
+    )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         caps = (await client.get("/v1/rl/capabilities")).json()
         assert (caps["eval"], caps["train_trace"], caps["weight_reload"]) == (evaluate, train, reload)
@@ -323,7 +470,7 @@ async def test_foreign_update_cannot_end_active_session():
             for payload in ({"update_id": "B"}, {}):
                 assert (await client.post(f"/{route}", json=payload)).status_code == 409
         assert calls == [("start_weight_update_with_id", ("123",))]
-        assert engine.get_weight_version() == "0"
+        assert await engine.get_weight_version() == "0"
         result = await client.post("/finish_weight_update", json={"update_id": "123", "weight_version": "1"})
         assert result.status_code == 200 and result.json()["weight_version"] == "1"
         assert calls[-1] == ("finish_weight_update", ())
@@ -410,7 +557,7 @@ async def test_failed_publication_does_not_wait_for_trainer_abort(failure, error
         await engine.update_weights({})
         await engine.finish_weight_update("bad", "broken")
 
-    assert engine.get_weight_version() == "0"
+    assert await engine.get_weight_version() == "0"
     app = FastAPI()
     app.include_router(router)
     app.state.engine_client = engine
@@ -423,7 +570,7 @@ async def test_failed_publication_does_not_wait_for_trainer_abort(failure, error
     await engine.start_weight_update("recovery")
     await engine.update_weights({})
     await engine.finish_weight_update("1", "recovery")
-    assert engine.get_weight_version() == "1"
+    assert await engine.get_weight_version() == "1"
     assert not engine._policy_reload_required and not active
 
 
