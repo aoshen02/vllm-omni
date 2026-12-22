@@ -92,10 +92,13 @@ Worker shutdown closes the WTE and releases its pipeline references before
 distributed-environment and memory-pool teardown. Repeated shutdown is a no-op;
 transport cleanup failures are logged and do not prevent the remaining cleanup.
 
-Dense updates are not transactional. A failed chunk can leave partially updated or
-meta tensors; resetting the target does not roll back model values. Stop training
-and recreate the rollout after a failed update. There is no automatic rollback
-or atomic commit across stages.
+AsyncOmni owns admission and serializes publication. Start reserves the session
+before fan-out; only a successful finish publishes a version. An explicit abort
+can preserve the previous policy only when all workers confirm rollback.
+Failed or cancelled RPCs trigger bounded cleanup, wake waiters and quarantine
+policy inference. If cleanup fails, retry it before accepting the next start.
+The π0.5 pipeline tracks checkpoint coverage during recovery. Ordinary dense
+updates can be selective; they provide no cross-stage atomicity.
 
 ## Merged adapter sessions
 
@@ -182,6 +185,7 @@ POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update
 ```
 
 The HTTP layer passes payloads to the engine. Invalid JSON, non-object request

@@ -172,15 +172,18 @@ def test_diffusion_worker_exposes_lifecycle(method):
     assert callable(getattr(DiffusionWorker, method, None))
 
 
-def _bare_diffusion_worker(engine=None, model=MagicMock()):
+def _bare_diffusion_worker(engine=None, model=None):
     """A DiffusionWorker with __init__ bypassed (no GPU/distributed setup)."""
+    from torch.nn import Module
+
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     worker = object.__new__(DiffusionWorker)
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
-    worker.model_runner = MagicMock()
-    worker.model_runner.pipeline = model
+    worker.model_runner = object.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = Module() if model is None else model
     return worker
 
 
@@ -398,6 +401,7 @@ def test_orchestrator_routes_only_to_configured_stages():
     omni.collective_rpc.assert_awaited_once_with(
         method="init_weight_transfer_engine",
         args=({"packed": False},),
+        kwargs=None,
         stage_ids=[1],
     )
 
@@ -426,14 +430,17 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     omni.collective_rpc.assert_awaited_once_with(
         method="start_weight_update",
         args=(),
+        kwargs=None,
         stage_ids=[0],
     )
 
+    asyncio.run(omni.finish_weight_update())
     omni.collective_rpc.reset_mock()
     asyncio.run(omni.start_weight_update(update_id="tok-123"))
     omni.collective_rpc.assert_awaited_once_with(
         method="start_weight_update_with_id",
         args=("tok-123",),
+        kwargs=None,
         stage_ids=[0],
     )
 
@@ -577,7 +584,7 @@ def test_loader_prepares_default_and_custom_pipelines(monkeypatch, load_format):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.zeros(2))
 
-    monkeypatch.setattr(diffusers_loader, "initialize_model", lambda config: Pipeline())
+    monkeypatch.setattr(diffusers_loader, "initialize_model", lambda config, *, model_init_kwargs=None: Pipeline())
     monkeypatch.setattr(diffusers_loader, "_resolve_custom_pipeline_cls", lambda name: Pipeline)
     loader = object.__new__(diffusers_loader.DiffusersPipelineLoader)
     loader.od_config = _reload_config()

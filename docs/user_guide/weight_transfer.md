@@ -73,13 +73,14 @@ In the upstream trainer API, `trainer_init` performs the HTTP init handshake (e.
 
 ### HTTP API (what the server exposes)
 
-The four endpoints mirror upstream vLLM's RLHF dev routes and are **mounted only when weight transfer is enabled** (with a security warning in the server log):
+The weight-transfer endpoints are **mounted only when weight transfer is enabled** (with a security warning in the server log):
 
 ```text
 POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update
 ```
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
@@ -99,11 +100,51 @@ await engine.update_weights(update_info)   # backend payload, as above
 await engine.finish_weight_update()
 ```
 
+### Policy rollouts
+
+Check `GET /v1/rl/capabilities` before sending JSON or msgpack to
+`POST /v1/realtime/batch_step`. Set `expected_policy_version` to require a
+specific version at admission. The response identifies the admitted version
+in `actual_policy_version` and preserves the input row order in `item_ids`.
+
+For π0.5, `model_actions` always contains the model-space output.
+
+- With raw `items[].robot_obs`, `actions` contains the server's postprocessed
+  actions. Use these directly.
+- With `preprocessed_inputs`, both fields contain the same model-space values.
+  Provide all `max_cameras` slots in both `images` and `image_masks`; mask
+  unused slots with `False` rather than omitting them.
+  Apply the training adapter's output transform exactly once, including any
+  unnormalization, relative-to-absolute conversion and action-dimension cropping.
+  Set `return_trajectory_latents` to receive `chains` and `transition_logprobs`.
+
+### Publishing a policy version
+
+Use one serialized publisher per engine. Pass the same `update_id` at start,
+finish and abort, and on chunks whose backend accepts it. An unnamed session
+omits the ID throughout. Send dense chunks once, in order: they carry no
+sequence numbers. A normal publication may update a subset of parameters;
+the publisher is responsible for sending the intended set. The version records
+a successful finish, not a checksum or an atomic commit across replicas.
+
+The frontend reserves the initial version and every published version until
+restart. If finish returns 409 for a reused version, the session stays active
+and policy requests wait. Retry finish with a fresh version in the same
+session, or abort and check the recovery status.
+
+Repeating a named start returns `IN_PROGRESS` while active and the recorded
+version after publication. With no active update, retrying finish with the
+same ID and version (or no version) returns the original receipt.
+If a chunk's delivery is uncertain, abort and restart with a fresh ID
+instead of replaying the chunk. Explicitly abort an abandoned session even
+when the last RPC succeeded.
+
 ## Error Semantics
 
 - Lifecycle calls fan out to every stage with weight transfer enabled and **fail if any stage reports an error** — a failed HTTP call means the round failed, it never silently succeeds.
 - Each worker enforces the protocol state machine: `update_weights` before `start_weight_update`, or a second `start_weight_update` without `finish_weight_update`, are rejected.
-- Dense updates are not transactional. A failed update can leave partial values or meta tensors. Recreate the rollout after failure; resetting the update target does not restore the old weights.
+- A mismatched session ID or policy version returns 409. After an RPC failure or cancellation the frontend attempts to abort the session on all workers. Unconfirmed rollback blocks policy rollouts with 503.
+- Dense writes are not transactional. For π0.5 recovery, publish the complete checkpoint in one new session before resuming. For backends without recovery coverage checks, recreate the rollout if the weights are uncertain.
 
 ## Engine-side LoRA merge
 

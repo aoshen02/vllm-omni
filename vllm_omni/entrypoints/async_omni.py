@@ -17,6 +17,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import cached_property, wraps
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -40,7 +41,14 @@ from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import client_error_metadata
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
+from vllm_omni.inputs.data import (
+    OmniDiffusionSamplingParams,
+    OmniSamplingParams,
+    PolicyRolloutBusyError,
+    PolicyVersionBinding,
+    PolicyVersionMismatchError,
+    disable_watermarking,
+)
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -73,6 +81,15 @@ def ar_level2_wake_enabled() -> bool:
     (e.g. an RL full-weight sync) before generating again.
     """
     return os.environ.get("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", "0") == "1"
+
+
+def _serialize_weight_update(method):
+    @wraps(method)
+    async def serialized(self, *args, **kwargs):
+        async with self._weight_update_lock:
+            return await method(self, *args, **kwargs)
+
+    return serialized
 
 
 class AsyncOmni(AsyncOmniBase, EngineClient):
@@ -121,6 +138,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # drain/offload. Streaming generate does not hold a slot while
         # waiting for the next client chunk.
         self._admitting: int = 0
+        self._policy_readers = 0
         # In-flight add_request_async tasks awaiting queue room, keyed by
         # internal request id. A full request queue against a paused engine
         # used to wedge the event loop (sync_q.put blocks the calling thread),
@@ -169,6 +187,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         submitted: asyncio.Future[None] | None = None,
         entry_stage_id: int = 0,
         watermarking: bool | None = None,
+        policy_version: PolicyVersionBinding | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Generate outputs for the given prompt(s) asynchronously.
 
@@ -226,7 +245,25 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # side. Park here until the full wake instead of erroring (#8678).
         streaming_input = isinstance(prompt, AsyncGenerator)
         async with self._pause_cond:
-            await self._pause_cond.wait_for(self._generation_admission_ready)
+            if policy_version is None:
+                await self._pause_cond.wait_for(self._generation_admission_ready)
+            else:
+                await self._pause_cond.wait_for(
+                    lambda: self._policy_reload_required
+                    or (self._generation_admission_ready() and self._active_update_id is None)
+                )
+                if self._policy_reload_required:
+                    raise PolicyRolloutBusyError("Policy unavailable until a complete weight reload succeeds")
+                # Reserve the reader before resolving the version: an async
+                # getter may yield to a publisher before dispatch.
+                self._policy_readers += 1
+                try:
+                    policy_version.actual = await self.get_weight_version()
+                    if policy_version.expected is not None and policy_version.expected != policy_version.actual:
+                        raise PolicyVersionMismatchError
+                except BaseException:
+                    self._policy_readers -= 1
+                    raise
             if not streaming_input:
                 self._admitting = getattr(self, "_admitting", 0) + 1
         admitting = not streaming_input
@@ -415,6 +452,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             logger.info(f"[AsyncOmni] Request {request_id} failed (input error): {e}")
             raise
         finally:
+            if policy_version is not None:
+                self._policy_readers -= 1
             self._cancel_input_pump(input_stream_task)
             if admitting:
                 await self._release_generate_admission()
@@ -879,6 +918,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             )
 
         return results
+
+    async def get_policy_rollout_spec(self) -> dict | None:
+        """Require all diffusion replicas to agree on the checkpoint contract."""
+        _, stages = self._split_stage_ids_by_type()
+        results = await self._engine_core_rpc("get_policy_rollout_spec", stage_ids=stages)
+        specs = [spec for stage in results for spec in (stage if isinstance(stage, list) else [stage])]
+        if not specs or not all(spec == specs[0] for spec in specs):
+            return None
+        return specs[0]
 
     async def _engine_core_rpc(
         self,
@@ -1789,24 +1837,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         return bool(self._weight_transfer_stage_ids())
 
     async def _weight_transfer_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
-        """Run a weight-transfer lifecycle RPC on the enabled stages, failing on errors.
-
-        ``StagePool.collective_rpc`` reports per-stage failures as
-        ``{"supported": False, "error": ...}`` result dicts instead of raising,
-        so a naive call could return 200 to the HTTP client while one stage
-        silently failed. Any error result therefore raises here; each worker's
-        lifecycle methods reset their own per-stage state on failure, so the
-        surviving stages are left in a consistent idle state and the trainer
-        can retry the full protocol.
-        """
+        """Run a lifecycle RPC, rejecting stage and nested replica errors."""
         stage_ids = self._weight_transfer_stage_ids()
         if not stage_ids:
             raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
-        results = await self.collective_rpc(method=method, args=args, stage_ids=stage_ids)
-        for result in results:
-            if isinstance(result, dict) and (result.get("error") is not None or result.get("supported") is False):
-                raise RuntimeError(f"{method} failed on a stage: {result.get('error', result)}")
-        return results
+        return await self._engine_core_rpc(method, args=args, stage_ids=stage_ids)
 
     async def init_weight_transfer_engine(self, init_info: dict) -> None:
         """Initialize weight transfer mechanism across all stages.
@@ -1817,69 +1852,173 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         await self._weight_transfer_rpc("init_weight_transfer_engine", (init_info,))
         logger.info("[%s] Weight transfer engine initialized", self._name)
 
-    def get_weight_version(self) -> str:
-        """Return the last committed policy weight version."""
+    async def get_weight_version(self) -> str:
+        """Return the committed version to the upstream EngineClient API."""
+        return self._committed_weight_version()
+
+    def _committed_weight_version(self) -> str:
+        """Return the last committed policy version, even during an update."""
         return str(getattr(self, "_weight_version", "0"))
 
+    _active_update_id: str | None = None
+    _last_aborted_id: str | None = None
+    _pending_abort: str | None = None
+    _policy_reload_required = False
+
+    @cached_property
+    def _weight_update_lock(self) -> asyncio.Lock:
+        return asyncio.Lock()
+
+    @cached_property
+    def _committed_update_ids(self) -> dict[str, str]:
+        return {}
+
+    @cached_property
+    def _published_weight_versions(self) -> set[str]:
+        return {self._committed_weight_version()}
+
+    def _check_update_owner(self, update_id: str | None) -> None:
+        owner = "__unnamed__" if update_id is None else update_id
+        if update_id == "__unnamed__" or self._active_update_id != owner:
+            raise PolicyRolloutBusyError("Weight update ID does not match the active session")
+
+    async def _end_weight_update(self) -> None:
+        self._active_update_id = None
+        if hasattr(self, "_pause_cond"):
+            await self._notify_generation_waiters()
+
+    async def _abort_workers(self, session: str) -> bool:
+        args = () if session == "__unnamed__" else (session,)
+        with anyio.fail_after(ABORT_TIMEOUT_S, shield=True):
+            results = await self._weight_transfer_rpc("abort_weight_update", args)
+        return bool(results) and all(
+            (bool(r) and all(item is True for item in r)) if isinstance(r, list) else r is True for r in results
+        )
+
+    async def _session_rpc(self, method: str, args: tuple[Any, ...] = ()) -> None:
+        """On an interrupted publication, drain surviving replicas even if the publisher is gone."""
+        session = self._active_update_id
+        if session is None:
+            raise PolicyRolloutBusyError("No active weight update")
+        try:
+            if method == "abort_weight_update":
+                self._policy_reload_required |= not await self._abort_workers(session)
+            else:
+                await self._weight_transfer_rpc(method, args)
+        except (Exception, asyncio.CancelledError):
+            # An RPC can fail after only some replicas applied it. Never publish
+            # a new version or assume the old weights survived a lost reply.
+            self._policy_reload_required = True
+            self._last_aborted_id = session
+            try:
+                await self._abort_workers(session)
+            except (Exception, asyncio.CancelledError):
+                self._pending_abort = session
+                logger.warning("Worker abort incomplete; retry before the next publication", exc_info=True)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await self._end_weight_update()
+            raise
+
+    @_serialize_weight_update
     async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
         """Start a new weight update session across configured stages (idempotent per update_id)."""
-        active_id = getattr(self, "_active_update_id", None)
+        active_id = self._active_update_id
         if update_id is not None:
-            if not isinstance(update_id, str) or not update_id.strip():
+            if not isinstance(update_id, str) or not update_id.strip() or update_id == "__unnamed__":
                 raise ValueError("update_id must be a non-empty string")
             if active_id == update_id:
-                return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": update_id}
-            committed = getattr(self, "_committed_update_ids", {})
-            if update_id in committed:
-                return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
-            await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
-        else:
-            await self._weight_transfer_rpc("start_weight_update")
+                return {
+                    "outcome": "IN_PROGRESS",
+                    "weight_version": self._committed_weight_version(),
+                    "update_id": update_id,
+                }
+            if update_id in self._committed_update_ids:
+                return {
+                    "outcome": "COMMITTED",
+                    "weight_version": self._committed_update_ids[update_id],
+                    "update_id": update_id,
+                }
+        if active_id is not None:
+            raise PolicyRolloutBusyError("Another weight update is active")
+        if getattr(self, "_policy_readers", 0):
+            raise PolicyRolloutBusyError("Drain active policy rollouts before updating their weights")
+        if self._pending_abort is not None:
+            await self._abort_workers(self._pending_abort)
+            self._pending_abort = None
+        if self._policy_reload_required:
+            # Even a replica that already committed before losing its reply
+            # must verify complete coverage on the next publication.
+            _, stages = self._split_stage_ids_by_type(self._weight_transfer_stage_ids())
+            if stages:
+                await self._engine_core_rpc("require_full_weight_reload", stage_ids=stages)
+        self._last_aborted_id = None
         self._active_update_id = update_id or "__unnamed__"
+        if update_id is None:
+            await self._session_rpc("start_weight_update")
+        else:
+            await self._session_rpc("start_weight_update_with_id", (update_id,))
         logger.info("[%s] Weight update session started (update_id=%s)", self._name, self._active_update_id)
-        return {"outcome": "IN_PROGRESS", "weight_version": self.get_weight_version(), "update_id": self._active_update_id}
+        return {
+            "outcome": "IN_PROGRESS",
+            "weight_version": self._committed_weight_version(),
+            "update_id": self._active_update_id,
+        }
 
+    @_serialize_weight_update
     async def update_weights(self, update_info: dict) -> None:
         """Send weight update chunk to all stages."""
-        await self._weight_transfer_rpc("update_weights", (update_info,))
+        if update_info.get("update_id") is not None:
+            self._check_update_owner(update_info["update_id"])
+        await self._session_rpc("update_weights", (update_info,))
         logger.debug("[%s] Weight chunk forwarded to stages", self._name)
 
+    @_serialize_weight_update
     async def finish_weight_update(
         self,
         weight_version: str | None = None,
         update_id: str | None = None,
     ) -> dict[str, str]:
-        """Finish the current weight update session and commit actual weight_version (idempotent per update_id)."""
-        committed = getattr(self, "_committed_update_ids", None)
-        if committed is None:
-            committed = {}
-            self._committed_update_ids = committed
-        if update_id is not None and update_id in committed:
-            return {"outcome": "COMMITTED", "weight_version": committed[update_id], "update_id": update_id}
+        """Publish a fresh version, or replay the result of a completed update."""
+        if self._active_update_id is None and update_id is not None and update_id in self._committed_update_ids:
+            version = self._committed_update_ids[update_id]
+            if weight_version is not None and str(weight_version) != version:
+                raise PolicyRolloutBusyError("This update was committed with another weight version")
+            return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
 
-        await self._weight_transfer_rpc("finish_weight_update")
-        if weight_version is not None and str(weight_version).strip():
-            new_ver = str(weight_version)
-        else:
-            cur = self.get_weight_version()
-            new_ver = str(int(cur) + 1) if cur.isdigit() else f"{cur}+1"
-        self._weight_version = new_ver
-        eff_id = update_id or getattr(self, "_active_update_id", None)
-        if eff_id and eff_id != "__unnamed__":
-            committed[eff_id] = new_ver
-        self._active_update_id = None
-        logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, new_ver)
-        return {"outcome": "COMMITTED", "weight_version": new_ver, "update_id": eff_id or ""}
+        self._check_update_owner(update_id)
+        version = str(weight_version) if weight_version is not None else ""
+        if not version.strip():
+            version = self._committed_weight_version()
+            while version in self._published_weight_versions:
+                version = str(int(version) + 1) if version.isdecimal() else f"{version}+1"
+        elif version in self._published_weight_versions:
+            # Keep admission closed until the owner retries with a fresh version or aborts.
+            raise PolicyRolloutBusyError("This weight version has already been published")
 
+        await self._session_rpc("finish_weight_update")
+        self._published_weight_versions.add(version)
+        self._weight_version = version
+        self._policy_reload_required = False
+        if update_id is not None:
+            self._committed_update_ids[update_id] = version
+        await self._end_weight_update()
+        logger.info("[%s] Weight update session finished (weight_version=%s)", self._name, version)
+        return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id or "__unnamed__"}
+
+    @_serialize_weight_update
     async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
         """Abort an in-progress weight update without advancing weight_version."""
-        if update_id is not None:
-            await self._weight_transfer_rpc("abort_weight_update", (update_id,))
-        else:
-            await self._weight_transfer_rpc("abort_weight_update")
-        self._active_update_id = None
-        logger.info("[%s] Weight update session aborted (weight_version=%s)", self._name, self.get_weight_version())
-        return {"outcome": "ROLLED_BACK", "aborted": True, "weight_version": self.get_weight_version()}
+        if self._active_update_id is not None or update_id is None or update_id != self._last_aborted_id:
+            self._check_update_owner(update_id)
+            await self._session_rpc("abort_weight_update")
+            self._last_aborted_id = update_id
+            await self._end_weight_update()
+        return {
+            "outcome": "RELOAD_REQUIRED" if self._policy_reload_required else "ROLLED_BACK",
+            "aborted": True,
+            "weight_version": self._committed_weight_version(),
+        }
 
     async def do_log_stats(self) -> None:
         """Log statistics.

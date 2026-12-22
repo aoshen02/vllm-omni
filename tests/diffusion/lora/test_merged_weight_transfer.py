@@ -191,6 +191,7 @@ def test_failed_session_cleanup_logs_warning_with_exc_info_without_masking_root_
 
 
 def test_post_commit_cleanup_failure_logs_warning_and_keeps_committed_policy_usable(pipeline, monkeypatch, caplog):
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     model, _, _ = pipeline
@@ -203,6 +204,8 @@ def test_post_commit_cleanup_failure_logs_warning_and_keeps_committed_policy_usa
 
     monkeypatch.setattr(IPCWeightTransferEngine, "receive_weights", receive)
     worker = object.__new__(DiffusionWorker)
+    worker.model_runner = object.__new__(DiffusionModelRunner)
+    worker.model_runner.pipeline = model
     worker.weight_transfer_engine = engine
     worker._weight_update_active = False
 

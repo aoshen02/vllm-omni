@@ -1034,7 +1034,11 @@ class MergedLoRAIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
                 update_attempted = True
                 self.client.update_weights(payload)
                 finish_attempted = True
-                self.client.finish_weight_update()
+                finish = self.client.finish_weight_update
+                if session_update_id is not None and _accepts_update_id(finish):
+                    finish(update_id=session_update_id)
+                else:
+                    finish()
                 session_finished = True
         except BaseException as exc:
             rpc_error = exc
@@ -1081,12 +1085,23 @@ class MergedLoRAIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
 
 
 class OmniHTTPWeightSyncClient(HTTPVLLMWeightSyncClient):
-    """HTTP weight-sync client passing ``update_id`` to Omni's ``/start_weight_update``."""
+    """Carry the trainer's session ID through Omni's HTTP update lifecycle."""
 
     def start_weight_update(self, update_id: str | None = None) -> None:
         validated_id = _validate_update_id(update_id)
         body = {"update_id": validated_id} if validated_id is not None else None
         self._post("start_weight_update", body)
+
+    def finish_weight_update(self, weight_version: str | None = None, *, update_id: str | None = None) -> None:
+        if update_id is None:
+            return super().finish_weight_update(weight_version)
+        body = {"update_id": _validate_update_id(update_id)}
+        if weight_version is not None:
+            body["weight_version"] = weight_version
+        self._post("finish_weight_update", body)
+
+    def abort_weight_update(self, update_id: str | None = None) -> None:
+        self._post("abort_weight_update", {"update_id": _validate_update_id(update_id)})
 
 
 WeightTransferEngineFactory.register_engine("omni_lora_ipc", MergedLoRAIPCWeightTransferEngine)

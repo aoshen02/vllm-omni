@@ -260,16 +260,14 @@ class OmniGPUWorkerBase(GPUWorker):
         self._weight_update_active = False
         self._weight_update_id = None
         engine = getattr(self, "weight_transfer_engine", None)
-        if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
-            engine.abort_weight_update()
-        elif engine is not None:
-            try:
+        rolled_back = False
+        try:
+            if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
+                rolled_back = engine.abort_weight_update()
+            elif engine is not None:
                 engine.reset_weight_update_target()
-            except Exception:
-                logger.warning(
-                    "Failed to reset weight update target during abort_weight_update.",
-                    exc_info=True,
-                )
+        except Exception:
+            logger.warning("Failed to clean up the weight transfer engine during abort.", exc_info=True)
         kv_loan = getattr(self, "_weight_update_kv_cache_loan", None)
         if kv_loan is not None and callable(getattr(kv_loan, "close", None)):
             try:
@@ -280,7 +278,7 @@ class OmniGPUWorkerBase(GPUWorker):
                     exc_info=True,
                 )
         self._maybe_restore_incomplete_after_non_mutating_abort()
-        return True
+        return rolled_back and not self.has_incomplete_weight_update()
 
     def remove_lora(self, lora_id: int) -> bool:
         """Restore the dense base for a merged policy, or remove a runtime adapter.
