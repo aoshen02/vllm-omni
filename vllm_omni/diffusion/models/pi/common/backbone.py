@@ -163,7 +163,7 @@ def embed_multimodal_prefix(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compose ordered camera and language embeddings into one prefix.
 
-    Cameras are embedded one slot at a time and retain their configured order.
+    Active camera views are embedded together in their configured order.
     Each per-batch camera-validity bit is expanded across that camera's image
     tokens, so a missing camera keeps its fixed token positions while masking
     every token in the slot. Language embeddings and their padding mask follow
@@ -188,17 +188,25 @@ def embed_multimodal_prefix(
     embeddings: list[torch.Tensor] = []
     padding_masks: list[torch.Tensor] = []
 
-    active_indices = [i for i, m in enumerate(image_masks) if m.any()]
-    if active_indices:
-        cat_images = torch.cat([images[i] for i in active_indices], dim=0)
-        cat_embeddings = embed_image(paligemma, cat_images)
-        batch_size, num_image_tokens = images[0].shape[0], cat_embeddings.shape[1]
-        for idx_pos, view_idx in enumerate(active_indices):
-            image_embedding = cat_embeddings[idx_pos * batch_size : (idx_pos + 1) * batch_size]
-            embeddings.append(image_embedding)
-            padding_masks.append(image_masks[view_idx][:, None].expand(batch_size, num_image_tokens))
-
     language_embedding = embed_language_tokens(paligemma, lang_tokens)
+    active_indices = [i for i, mask in enumerate(image_masks) if mask.any()]
+    encoded = {}
+    if active_indices:
+        pixels = torch.cat([images[i] for i in active_indices], dim=0)
+        features = embed_image(paligemma, pixels)
+        encoded = dict(zip(active_indices, features.chunk(len(active_indices), dim=0)))
+
+    for index, mask in enumerate(image_masks):
+        if index in encoded:
+            embedding = encoded[index]
+        elif encoded:
+            embedding = torch.zeros_like(encoded[active_indices[0]])
+        else:
+            num_tokens = paligemma.config.text_config.num_image_tokens
+            embedding = language_embedding.new_zeros(lang_tokens.shape[0], num_tokens, language_embedding.shape[-1])
+        embeddings.append(embedding)
+        padding_masks.append(mask[:, None].expand(-1, embedding.shape[1]))
+
     embeddings.append(language_embedding)
     padding_masks.append(lang_masks)
 
