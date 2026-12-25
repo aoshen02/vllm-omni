@@ -86,6 +86,62 @@ def test_multimodal_prefix_preserves_camera_order_and_masks_missing_slots(num_vi
     assert not attention_markers.any()
 
 
+def test_missing_wrist_keeps_same_prefix_layout_alone_and_in_mixed_batch(monkeypatch):
+    encoded = []
+
+    def embed_image(_model, image):
+        encoded.append(image[:, 0, 0].tolist())
+        return image
+
+    monkeypatch.setattr(backbone, "embed_image", embed_image)
+    monkeypatch.setattr(backbone, "embed_language_tokens", lambda _model, tokens: tokens)
+
+    def prefix(batch):
+        images = [torch.full((batch, 2, 1), value) for value in (1.0, 2.0, 3.0)]
+        valid = torch.ones(batch, dtype=torch.bool)
+        wrist = torch.arange(batch) > 0
+        return backbone.embed_multimodal_prefix(
+            images,
+            [valid, wrist, valid],
+            torch.full((batch, 1, 1), 9.0),
+            valid[:, None],
+            paligemma=object(),
+            expected_num_views=3,
+        )
+
+    alone, mask, markers = prefix(1)
+    mixed, mixed_mask, mixed_markers = prefix(2)
+    assert alone.shape == (1, 7, 1)
+    assert encoded == [[1.0, 3.0], [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]]
+    assert mask.tolist() == [[True, True, False, False, True, True, True]]
+    assert alone[mask].flatten().tolist() == [1.0, 1.0, 3.0, 3.0, 9.0]
+    assert torch.equal(mixed_mask[:1], mask)
+    assert torch.equal(mixed[:1][mask], alone[mask])
+    assert mixed_mask[1].all()
+    assert mixed[1, :, 0].tolist() == [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 9.0]
+    assert torch.equal(mixed_markers[:1], markers)
+    assert not mixed_markers.any()
+
+
+def test_all_cameras_masked_keeps_slots_without_vision_encoder(monkeypatch):
+    monkeypatch.setattr(backbone, "embed_language_tokens", lambda _model, tokens: tokens)
+    from transformers import PaliGemmaConfig
+
+    class Model:
+        config = PaliGemmaConfig(vision_config={"image_size": 4, "patch_size": 2})
+
+    model = Model()
+    embeddings, mask, _ = backbone.embed_multimodal_prefix(
+        [torch.empty(1, 3, 4, 4)] * 3,
+        [torch.tensor([False])] * 3,
+        torch.tensor([[[9.0]]]),
+        torch.tensor([[True]]),
+        paligemma=model,
+    )
+    assert mask.tolist() == [[False] * 12 + [True]]
+    assert embeddings[0, :, 0].tolist() == [0.0] * 12 + [9.0]
+
+
 @pytest.mark.parametrize(
     "images,image_masks,error",
     [
