@@ -132,6 +132,7 @@ class Pi05Config:
 
     # Weight dtype the checkpoint was saved in.
     dtype: str = "float32"
+    openpi_vision_bf16: bool = False
 
     # ── Relative actions ──────────────────────────────────────────────
     # True when the checkpoint was trained on actions relative to the current
@@ -191,6 +192,8 @@ class Pi05Config:
         # from the top-level OmniDiffusionConfig and is validated there.
         if self.dtype not in SUPPORTED_DTYPE_NAMES:
             raise ValueError(f"dtype must be one of {sorted(SUPPORTED_DTYPE_NAMES)}, got {self.dtype!r}.")
+        if not isinstance(self.openpi_vision_bf16, bool):
+            raise ValueError(f"openpi_vision_bf16 must be a boolean, got {self.openpi_vision_bf16!r}.")
 
         # Derive the camera order from input_features if not given explicitly.
         if self.image_feature_keys is None and self.input_features:

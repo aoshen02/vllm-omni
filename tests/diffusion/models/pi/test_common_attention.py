@@ -50,6 +50,36 @@ def test_eager_attention_slices_reusable_mask_to_key_length():
     assert torch.equal(actual, torch.full_like(actual, 2.0))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_eager_attention_matches_reference_with_grouped_queries(dtype, use_mask):
+    generator = torch.Generator().manual_seed(914)
+    query = torch.randn(2, 4, 3, 4, generator=generator).to(dtype)
+    key = torch.randn(2, 2, 4, 4, generator=generator).to(dtype)
+    value = torch.randn(2, 2, 4, 4, generator=generator).to(dtype)
+    mask = None
+    if use_mask:
+        visibility = torch.tensor(
+            [
+                [[True, False, True, False, True], [False, True, True, True, True], [False, False, False, False, True]],
+                [[True, True, True, True, False], [True, False, False, False, True], [True, True, False, False, True]],
+            ]
+        )
+        mask = attention.prepare_attention_masks_4d(visibility)
+        assert mask.dtype == torch.float32
+
+    repeated_key = torch.repeat_interleave(key, 2, dim=1)
+    repeated_value = torch.repeat_interleave(value, 2, dim=1)
+    logits = (query @ repeated_key.transpose(-1, -2)) * 0.5
+    if mask is not None:
+        logits = logits.float() + mask[..., : key.shape[-2]]
+    expected = logits.float().softmax(dim=-1).to(dtype) @ repeated_value
+
+    actual = attention.eager_attention(query, key, value, mask, num_kv_groups=2, scaling=0.5)
+
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
+
 @pytest.mark.parametrize("name", ["pad_masks", "att_masks"])
 def test_make_att_2d_masks_rejects_non_matrix_inputs(name):
     masks = {

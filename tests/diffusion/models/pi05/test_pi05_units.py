@@ -323,6 +323,31 @@ def test_pipeline_rejects_missing_model_weights_before_initialization(tmp_path):
         pipeline._initialize_model()
 
 
+def test_pipeline_reports_missing_tokenizer_at_startup(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.pi05 import pipeline_pi05
+
+    def fail_load_tokenizer(_pipeline):
+        raise OSError("tokenizer files are missing")
+
+    monkeypatch.setattr(pipeline_pi05.pipeline_helpers, "resolve_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_pi05.Pi05Pipeline, "_load_tokenizer", fail_load_tokenizer)
+    monkeypatch.setattr(pipeline_pi05.Pi05Pipeline, "_initialize_model", lambda _pipeline: torch.nn.Identity())
+    config = SimpleNamespace(
+        model=str(tmp_path), model_config=_LEROBOT_CFG, custom_pipeline_args={}, dtype=torch.float32
+    )
+
+    with pytest.raises(OSError, match="tokenizer files are missing"):
+        pipeline_pi05.Pi05Pipeline(od_config=config)
+
+
+def test_policy_batches_do_not_enable_scheduler_request_batching():
+    from vllm_omni.diffusion.models.pi05.pipeline_pi05 import Pi05Pipeline
+
+    assert not getattr(Pi05Pipeline, "supports_request_batch", False)
+
+
 def test_build_config_merges_the_deploy_yaml_over_the_checkpoint(tmp_path):
     """The deploy yaml carries the runtime knobs and the checkpoint carries the
     feature schema and the stats. Both have to land on one config."""
@@ -931,7 +956,79 @@ def test_resolve_dtype_rejects_unvalidated_dtypes(declared):
         Pi05Pipeline._resolve_dtype(OmniDiffusionConfig(dtype=declared))
 
 
-def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path):
+@pytest.mark.parametrize("compile_enabled", [False, True])
+@pytest.mark.parametrize("nested_vision", [False, True])
+def test_compile_preserves_vision_weight_names_and_tf32_settings(monkeypatch, tmp_path, compile_enabled, nested_vision):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.pi05 import pipeline_pi05
+
+    class Encoder(torch.nn.Linear):
+        def forward(self, inputs_embeds):
+            return SimpleNamespace(last_hidden_state=super().forward(inputs_embeds))
+
+    class TinyPi05(torch.nn.Module):
+        def denoise_step(self, actions):
+            return actions + 1
+
+    vision = torch.nn.Module()
+    vision.embeddings = torch.nn.Identity()
+    vision.encoder = Encoder(2, 2)
+    paligemma = torch.nn.Module()
+    paligemma.model = torch.nn.Module()
+    paligemma.model.vision_tower = vision
+    if nested_vision:
+        paligemma.model.vision_tower = torch.nn.Module()
+        paligemma.model.vision_tower.vision_model = vision
+    paligemma.model.multi_modal_projector = torch.nn.Identity()
+    model = TinyPi05()
+    model.paligemma_with_expert = torch.nn.Module()
+    model.paligemma_with_expert.paligemma = paligemma
+    tower = paligemma.model.vision_tower
+    weight_names = set(model.state_dict())
+    pixels = torch.zeros(1, 2)
+    expected = backbone.embed_image(paligemma, pixels)
+    compiled_calls = []
+
+    def record_compile(fn, *, mode, dynamic):
+        assert mode == "default"
+        assert dynamic
+        if isinstance(fn, torch.nn.Module):
+            wrapper = torch.nn.Module()
+            wrapper._orig_mod = fn
+            return wrapper
+
+        def run(*args, **kwargs):
+            compiled_calls.append(fn.__self__)
+            return fn(*args, **kwargs)
+
+        return run
+
+    (tmp_path / "model.safetensors").touch()
+    pipeline = object.__new__(pipeline_pi05.Pi05Pipeline)
+    pipeline.model_dir = str(tmp_path)
+    pipeline.config = Pi05Config()
+    pipeline._device = torch.device("cpu")
+    pipeline._torch_dtype = torch.float32
+    monkeypatch.setenv("VLLM_OMNI_PI05_COMPILE", str(int(compile_enabled)))
+    monkeypatch.setattr(torch, "compile", record_compile)
+    monkeypatch.setattr(torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=False))
+    monkeypatch.setattr(torch.backends, "cudnn", SimpleNamespace(allow_tf32=False))
+    monkeypatch.setattr(pipeline_pi05, "Pi05ForActionPrediction", lambda _config: model)
+    monkeypatch.setattr(pipeline_pi05.Pi05Pipeline, "_load_checkpoint", lambda _self, _model: None)
+
+    assert pipeline._initialize_model() is model
+    assert paligemma.model.vision_tower is tower
+    assert set(model.state_dict()) == weight_names
+    assert not torch.backends.cuda.matmul.allow_tf32
+    assert not torch.backends.cudnn.allow_tf32
+    torch.testing.assert_close(backbone.embed_image(paligemma, pixels), expected)
+    torch.testing.assert_close(model.denoise_step(pixels), pixels + 1)
+    assert compiled_calls == ([vision.encoder, model] if compile_enabled else [])
+
+
+@pytest.mark.parametrize("openpi_vision_bf16", [False, True])
+def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path, openpi_vision_bf16):
     """Checkpoint tensors must be copied directly into their final dtypes.
 
     LeRobot casts only the inner PaliGemma/expert module; the outer action and
@@ -946,6 +1043,8 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
             self.paligemma_with_expert = torch.nn.Module()
             self.paligemma_with_expert.backbone = torch.nn.Linear(2, 2)
             self.paligemma_with_expert.vision_tower = torch.nn.Linear(2, 2)
+            self.paligemma_with_expert.vision_tower.patch_embedding = torch.nn.Linear(2, 2)
+            self.paligemma_with_expert.multi_modal_projector = torch.nn.Linear(2, 2)
             self.paligemma_with_expert.input_layernorm = torch.nn.LayerNorm(2)
             self.paligemma_with_expert.register_buffer("floating_buffer", torch.ones(1))
             self.action_in_proj = torch.nn.Linear(2, 2)
@@ -965,7 +1064,7 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
     (tmp_path / "model.safetensors").touch()
     pipeline = object.__new__(pipeline_pi05.Pi05Pipeline)
     pipeline.model_dir = str(tmp_path)
-    pipeline.config = object()
+    pipeline.config = Pi05Config.from_model_config({"openpi_vision_bf16": openpi_vision_bf16})
     pipeline._device = torch.device("cpu")
     pipeline._torch_dtype = torch.bfloat16
     monkeypatch.setattr(pipeline_pi05, "Pi05ForActionPrediction", lambda _config: model)
@@ -975,8 +1074,11 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
 
     assert observed_dtypes["paligemma_with_expert.backbone.weight"] is torch.bfloat16
     assert model.paligemma_with_expert.floating_buffer.dtype is torch.bfloat16
+    vision_dtype = torch.bfloat16 if openpi_vision_bf16 else torch.float32
+    assert observed_dtypes["paligemma_with_expert.vision_tower.weight"] is vision_dtype
+    assert observed_dtypes["paligemma_with_expert.multi_modal_projector.weight"] is vision_dtype
     for name in (
-        "paligemma_with_expert.vision_tower.weight",
+        "paligemma_with_expert.vision_tower.patch_embedding.weight",
         "paligemma_with_expert.input_layernorm.weight",
         "action_in_proj.weight",
         "action_out_proj.weight",
@@ -986,6 +1088,11 @@ def test_bfloat16_layout_is_applied_before_checkpoint_load(monkeypatch, tmp_path
         assert observed_dtypes[name] is torch.float32
     assert initialized is model
     assert not initialized.training
+
+
+def test_openpi_vision_bfloat16_requires_boolean_config():
+    with pytest.raises(ValueError, match="openpi_vision_bf16 must be a boolean"):
+        Pi05Config.from_model_config({"openpi_vision_bf16": "false"})
 
 
 @pytest.mark.slow
