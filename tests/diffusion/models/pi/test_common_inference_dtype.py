@@ -16,6 +16,8 @@ class _TinyInner(nn.Module):
         super().__init__()
         self.backbone = nn.Linear(2, 2)
         self.vision_tower = nn.Linear(2, 2)
+        self.vision_tower.patch_embedding = nn.Linear(2, 2)
+        self.vision_tower.position_embedding = nn.Embedding(2, 2)
         self.multi_modal_projector = nn.Linear(2, 2)
         self.input_layernorm = nn.LayerNorm(2)
         self.post_attention_layernorm = nn.LayerNorm(2)
@@ -68,6 +70,20 @@ def test_bfloat16_policy_matches_lerobot_mixed_layout():
     ):
         assert module.weight.dtype is torch.float32
     assert model.outer_floating_buffer.dtype is torch.float32
+
+
+def test_openpi_vision_bfloat16_is_opt_in():
+    model = _TinyPi()
+
+    inference_dtype.apply_pi_inference_dtype(model, torch.bfloat16, openpi_vision_bf16=True)
+
+    inner = model.paligemma_with_expert
+    assert inner.vision_tower.weight.dtype is torch.bfloat16
+    assert inner.multi_modal_projector.weight.dtype is torch.bfloat16
+    assert inner.vision_tower.patch_embedding.weight.dtype is torch.float32
+    assert inner.vision_tower.position_embedding.weight.dtype is torch.float32
+    assert inner.input_layernorm.weight.dtype is torch.float32
+    assert model.action_in_proj.weight.dtype is torch.float32
 
 
 def test_policy_rejects_unvalidated_dtype():

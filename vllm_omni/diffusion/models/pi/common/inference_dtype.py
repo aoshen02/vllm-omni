@@ -7,16 +7,13 @@ from torch import nn
 
 SUPPORTED_INFERENCE_DTYPES = (torch.float32, torch.bfloat16)
 
-# LeRobot keeps the full vision path and numerically sensitive normalization
-# parameters in float32. All other PaliGemma/action-expert parameters use
-# bfloat16, while projections owned by the outer Pi model remain float32.
-FLOAT32_IN_BFLOAT16_SELECTORS = (
-    "patch_embedding",
-    "position_embedding",
+_FLOAT32_NORMALIZATION_SELECTORS = (
     "input_layernorm",
     "post_attention_layernorm",
     "model.norm",
 )
+FLOAT32_IN_BFLOAT16_SELECTORS = ("vision_tower", "multi_modal_projector", *_FLOAT32_NORMALIZATION_SELECTORS)
+_OPENPI_FLOAT32_IN_BFLOAT16_SELECTORS = ("patch_embedding", "position_embedding", *_FLOAT32_NORMALIZATION_SELECTORS)
 
 
 def match_module_input_dtype(tensor: torch.Tensor, module: nn.Module) -> torch.Tensor:
@@ -27,12 +24,14 @@ def match_module_input_dtype(tensor: torch.Tensor, module: nn.Module) -> torch.T
     return tensor.to(dtype=weight.dtype)
 
 
-def apply_pi_inference_dtype(model: nn.Module, dtype: torch.dtype) -> None:
-    """Apply the shared FP32 or LeRobot-style mixed-BF16 layout.
+def apply_pi_inference_dtype(model: nn.Module, dtype: torch.dtype, *, openpi_vision_bf16: bool = False) -> None:
+    """Apply the shared FP32 or mixed-BF16 weight layout.
 
     Pi0 and Pi0.5 both expose their PaliGemma/action-expert pair through
     ``paligemma_with_expert``. In BF16 mode that inner module follows
-    LeRobot's mixed policy; the variant-specific outer projections stay FP32.
+    LeRobot's mixed policy by default. OpenPI's layout keeps the patch and
+    position embeddings in FP32 and uses BF16 for the rest of the vision tower
+    and projector. The variant-specific outer projections always stay FP32.
     """
     if dtype == torch.float32:
         model.to(dtype=torch.float32)
@@ -40,11 +39,10 @@ def apply_pi_inference_dtype(model: nn.Module, dtype: torch.dtype) -> None:
     if dtype != torch.bfloat16:
         raise ValueError(f"Unsupported Pi-family inference dtype: {dtype!r}.")
 
+    selectors = _OPENPI_FLOAT32_IN_BFLOAT16_SELECTORS if openpi_vision_bf16 else FLOAT32_IN_BFLOAT16_SELECTORS
     inner_model = model.paligemma_with_expert
     for name, parameter in inner_model.named_parameters():
-        target_dtype = (
-            torch.float32 if any(selector in name for selector in FLOAT32_IN_BFLOAT16_SELECTORS) else torch.bfloat16
-        )
+        target_dtype = torch.float32 if any(selector in name for selector in selectors) else torch.bfloat16
         parameter.data = parameter.data.to(dtype=target_dtype)
     for buffer in inner_model.buffers():
         if buffer.is_floating_point():

@@ -83,7 +83,6 @@ class Pi05Pipeline(nn.Module):
 
     supports_weight_reload = True
     supports_inplace_weight_reload = True
-    supports_request_batch = True
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
@@ -99,14 +98,10 @@ class Pi05Pipeline(nn.Module):
         self._torch_dtype = self._resolve_dtype(od_config)
         self._device = pipeline_helpers.resolve_device()
 
-        try:
-            self.tokenizer = self._load_tokenizer()
-        except Exception as exc:
-            logger.warning("Pi05Pipeline: tokenizer load failed (%s); raw robot_obs disabled, preprocessed_inputs still enabled.", exc)
-            self.tokenizer = None
+        self.tokenizer = self._load_tokenizer()
         self.model = self._initialize_model()
 
-        self.processor = Pi05Processor(self.config, self.tokenizer, self._device) if self.tokenizer is not None else None
+        self.processor = Pi05Processor(self.config, self.tokenizer, self._device)
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -168,18 +163,18 @@ class Pi05Pipeline(nn.Module):
             expected = os.path.join(self.model_dir or "<missing-model-dir>", "model.safetensors")
             raise FileNotFoundError(f"π0.5 serving requires checkpoint weights at {expected}.")
         model = Pi05ForActionPrediction(self.config)
-        inference_dtype.apply_pi_inference_dtype(model, self._torch_dtype)
+        inference_dtype.apply_pi_inference_dtype(
+            model, self._torch_dtype, openpi_vision_bf16=self.config.openpi_vision_bf16
+        )
         model.to(device=self._device)
         self._load_checkpoint(model)
         model.eval()
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
         if os.environ.get("VLLM_OMNI_PI05_COMPILE", "0") == "1":
-            logger.info("Pi05Pipeline: compiling denoise_step and vision_tower with torch.compile(mode='default')")
+            logger.info("Pi05Pipeline: compiling denoise_step and SigLIP encoder with torch.compile(mode='default')")
             model.denoise_step = torch.compile(model.denoise_step, mode="default", dynamic=True)
-            model.paligemma_with_expert.paligemma.model.vision_tower = torch.compile(
-                model.paligemma_with_expert.paligemma.model.vision_tower, mode="default", dynamic=True
-            )
+            vision_tower = model.paligemma_with_expert.paligemma.model.vision_tower
+            vision_model = getattr(vision_tower, "vision_model", vision_tower)
+            vision_model.encoder.compile(mode="default", dynamic=True)
         return model
 
     def _load_checkpoint(self, model: Pi05ForActionPrediction) -> None:
@@ -216,13 +211,9 @@ class Pi05Pipeline(nn.Module):
         return_trace = bool(extra_args.get("return_trajectory_latents", False))
 
         if preprocessed is not None:
-            images = [
-                torch.as_tensor(img, device=self._device, dtype=torch.float32)
-                for img in preprocessed["images"]
-            ]
+            images = [torch.as_tensor(img, device=self._device, dtype=torch.float32) for img in preprocessed["images"]]
             image_masks = [
-                torch.as_tensor(mask, device=self._device, dtype=torch.bool)
-                for mask in preprocessed["image_masks"]
+                torch.as_tensor(mask, device=self._device, dtype=torch.bool) for mask in preprocessed["image_masks"]
             ]
             lang_tokens = torch.as_tensor(preprocessed["lang_tokens"], device=self._device, dtype=torch.long)
             lang_masks = torch.as_tensor(preprocessed["lang_masks"], device=self._device, dtype=torch.bool)
@@ -289,7 +280,8 @@ class Pi05Pipeline(nn.Module):
                     },
                 )
             return DiffusionOutput(
-                error="Pi05Pipeline.forward requires sampling_params.extra_args['robot_obs'] or ['preprocessed_inputs'].",
+                error="Pi05Pipeline.forward requires sampling_params.extra_args"
+                "['robot_obs'] or ['preprocessed_inputs'].",
             )
 
         if isinstance(robot_obs, list):
